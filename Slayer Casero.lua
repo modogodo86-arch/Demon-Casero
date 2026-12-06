@@ -1,5 +1,5 @@
 -- Nombre del script: Maestro de el Pensamiento
--- Categoría: Player (No CD + Kill Aura por Radio y % de Vida -> Valores locales a 0)
+-- Categoría: Player (No CD + Kill Aura + Inf Stamina + Inf Jump)
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -37,7 +37,7 @@ local manage_cd = safeRequire(subsetsGameplay and subsetsGameplay:FindFirstChild
 local gameSettings = safeRequire(globalFolder and globalFolder:FindFirstChild("gameSettings"))
 
 -- ============================================================================
--- 2. LÓGICA DE COOLDOWN A 0 (TOGGLE PLAYER)
+-- 2. LÓGICA DE COOLDOWN A 0
 -- ============================================================================
 local CdEnabled = false
 local shcConnection = nil
@@ -264,7 +264,101 @@ local function runAuraPass()
 end
 
 -- ============================================================================
--- 4. INTERFAZ OSCURA "MAESTRO DE EL PENSAMIENTO" (CATEGORÍA PLAYER)
+-- 4. LÓGICA DE INF STAMINA (COSTO STAMINA = 0 + RECARGA) E INF JUMP
+-- ============================================================================
+local InfStaminaEnabled = false
+local InfJumpEnabled = false
+local savedStaminaCosts = {}
+
+local function setSkillStaminaCostsZero(enable)
+	local tablesToScan = {}
+	if type(PlayerProfile) == "table" and type(PlayerProfile.skill_info) == "table" then
+		table.insert(tablesToScan, PlayerProfile.skill_info)
+	end
+	if type(Skill_Info) == "table" then
+		table.insert(tablesToScan, Skill_Info)
+	end
+
+	if enable then
+		for _, skillDict in ipairs(tablesToScan) do
+			for _, info in pairs(skillDict) do
+				if type(info) == "table" and type(info.Stamina) == "number" then
+					if savedStaminaCosts[info] == nil then
+						savedStaminaCosts[info] = info.Stamina
+					end
+					pcall(function()
+						info.Stamina = 0
+					end)
+				end
+			end
+		end
+	else
+		for info, origCost in pairs(savedStaminaCosts) do
+			if type(info) == "table" then
+				pcall(function()
+					info.Stamina = origCost
+				end)
+			end
+		end
+		table.clear(savedStaminaCosts)
+	end
+end
+
+local function refillLocalStamina()
+	if not InfStaminaEnabled then
+		return
+	end
+
+	local playerService = ReplicatedStorage:FindFirstChild("Player_Service")
+	local valuesFolder = playerService and playerService:FindFirstChild("Values")
+	local myValues = valuesFolder and valuesFolder:FindFirstChild(LocalPlayer.Name)
+
+	if myValues then
+		local staminaObj = myValues:FindFirstChild("Stamina")
+		if staminaObj and (staminaObj:IsA("NumberValue") or staminaObj:IsA("IntValue")) then
+			local maxVal = staminaObj:FindFirstChild("MaxValue")
+			local targetVal = (maxVal and maxVal.Value) or staminaObj:GetAttribute("MaxValue") or 657
+			pcall(function()
+				staminaObj.Value = math.max(staminaObj.Value, targetVal)
+			end)
+		end
+	end
+
+	local char = LocalPlayer.Character
+	if char then
+		for _, desc in ipairs(char:GetDescendants()) do
+			if (desc:IsA("NumberValue") or desc:IsA("IntValue")) and string.lower(desc.Name) == "stamina" then
+				pcall(function()
+					desc.Value = 657
+				end)
+			end
+		end
+	end
+end
+
+local function applyInfStamina(enable)
+	InfStaminaEnabled = enable
+	setSkillStaminaCostsZero(enable)
+	if enable then
+		refillLocalStamina()
+	end
+end
+
+UserInputService.JumpRequest:Connect(function()
+	if not InfJumpEnabled then
+		return
+	end
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if hum and hum.Health > 0 then
+		pcall(function()
+			hum:ChangeState(Enum.HumanoidStateType.Jumping)
+		end)
+	end
+end)
+
+-- ============================================================================
+-- 5. INTERFAZ OSCURA "MAESTRO DE EL PENSAMIENTO" (CATEGORÍA PLAYER)
 -- ============================================================================
 local parentContainer = (pcall(function()
 	return CoreGui
@@ -281,8 +375,8 @@ screenGui.Parent = parentContainer
 
 local mainFrame = Instance.new("Frame")
 mainFrame.Name = "MainFrame"
-mainFrame.Size = UDim2.new(0, 380, 0, 280)
-mainFrame.Position = UDim2.new(0.5, -190, 0.4, -140)
+mainFrame.Size = UDim2.new(0, 380, 0, 368)
+mainFrame.Position = UDim2.new(0.5, -190, 0.35, -184)
 mainFrame.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
 mainFrame.BorderSizePixel = 0
 mainFrame.Active = true
@@ -452,6 +546,25 @@ end
 auraBox.MouseButton1Click:Connect(toggleAura)
 auraBtn.MouseButton1Click:Connect(toggleAura)
 
+-- Casilla 3: Inf Stamina
+local _, stamBox, stamBtn, setStamVisual = createCheckboxRow(112, "Inf Stamina (Costo 0 + Recarga)")
+local function toggleStam()
+	local nextState = not InfStaminaEnabled
+	setStamVisual(nextState)
+	applyInfStamina(nextState)
+end
+stamBox.MouseButton1Click:Connect(toggleStam)
+stamBtn.MouseButton1Click:Connect(toggleStam)
+
+-- Casilla 4: Inf Jump
+local _, jumpBox, jumpBtn, setJumpVisual = createCheckboxRow(156, "Inf Jump")
+local function toggleJump()
+	InfJumpEnabled = not InfJumpEnabled
+	setJumpVisual(InfJumpEnabled)
+end
+jumpBox.MouseButton1Click:Connect(toggleJump)
+jumpBtn.MouseButton1Click:Connect(toggleJump)
+
 -- Helper de Barra Deslizable (Slider)
 local function createSlider(yPos, labelPrefix, suffix, minVal, maxVal, initialVal, onChanged)
 	local frame = Instance.new("Frame")
@@ -521,15 +634,19 @@ local function createSlider(yPos, labelPrefix, suffix, minVal, maxVal, initialVa
 	end)
 end
 
-createSlider(112, "Radio de detección", " studs", 5, 100, AuraRadius, function(val)
+createSlider(200, "Radio de detección", " studs", 5, 100, AuraRadius, function(val)
 	AuraRadius = val
 end)
 
-createSlider(168, "Umbral de vida (HP %)", "%", 1, 100, HpPercentThreshold, function(val)
+createSlider(256, "Umbral de vida (HP %)", "%", 1, 100, HpPercentThreshold, function(val)
 	HpPercentThreshold = val
 end)
 
 RunService.Heartbeat:Connect(function()
+	if InfStaminaEnabled then
+		refillLocalStamina()
+	end
+
 	if not KillAuraEnabled then
 		return
 	end
