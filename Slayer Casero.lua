@@ -1,0 +1,542 @@
+-- Nombre del script: Maestro de el Pensamiento
+-- Categoría: Player (No CD + Kill Aura por Radio y % de Vida -> Valores locales a 0)
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- ============================================================================
+-- 1. UTILIDADES Y REFERENCIAS DE MÓDULOS
+-- ============================================================================
+local function safeRequire(inst)
+	if not inst then
+		return nil
+	end
+	local ok, res = pcall(require, inst)
+	return ok and res or nil
+end
+
+local cam = ReplicatedStorage:FindFirstChild("CAM")
+local globalFolder = cam and cam:FindFirstChild("Global")
+local subsetsGameplay = globalFolder
+	and globalFolder:FindFirstChild("Subsets")
+	and globalFolder.Subsets:FindFirstChild("Gameplay")
+
+local PlayerProfile = safeRequire(globalFolder and globalFolder:FindFirstChild("PlayerProfile"))
+local Skill_Info = safeRequire(
+	globalFolder
+		and globalFolder:FindFirstChild("PlayerProfile")
+		and globalFolder.PlayerProfile:FindFirstChild("Skill_Info")
+)
+local manage_cd = safeRequire(subsetsGameplay and subsetsGameplay:FindFirstChild("manage_cd"))
+local gameSettings = safeRequire(globalFolder and globalFolder:FindFirstChild("gameSettings"))
+
+-- ============================================================================
+-- 2. LÓGICA DE COOLDOWN A 0 (TOGGLE PLAYER)
+-- ============================================================================
+local CdEnabled = false
+local shcConnection = nil
+local originalValues = {
+	dashCooldown = nil,
+	skillInfoCooldown = nil,
+	defaultSkillCooldown = nil,
+	CooldownGroupShare = nil,
+	origSetSkillCd = nil,
+}
+
+if type(PlayerProfile) == "table" and type(PlayerProfile.skill_info) == "table" then
+	local dash = PlayerProfile.skill_info["Dash"]
+	if type(dash) == "table" then
+		originalValues.dashCooldown = dash.Cooldown
+	end
+end
+if type(Skill_Info) == "table" and type(Skill_Info["Dash"]) == "table" then
+	originalValues.skillInfoCooldown = Skill_Info["Dash"].Cooldown
+end
+if type(gameSettings) == "table" then
+	originalValues.defaultSkillCooldown = gameSettings.defaultSkillCooldown
+	originalValues.CooldownGroupShare = gameSettings.CooldownGroupShare
+end
+if type(manage_cd) == "table" and type(manage_cd.set_skill_cd) == "function" then
+	originalValues.origSetSkillCd = manage_cd.set_skill_cd
+end
+
+local function zeroShc(character)
+	if not character or not CdEnabled then
+		return
+	end
+	local shc = character:FindFirstChild("SHC")
+	if not shc then
+		return
+	end
+
+	for _, child in ipairs(shc:GetChildren()) do
+		if child:IsA("NumberValue") then
+			child.Value = 0
+			child:SetAttribute("Started", 0)
+		end
+	end
+
+	if not shcConnection then
+		shcConnection = shc.ChildAdded:Connect(function(child)
+			if CdEnabled and child:IsA("NumberValue") then
+				task.defer(function()
+					if child and child.Parent and CdEnabled then
+						child.Value = 0
+						child:SetAttribute("Started", 0)
+					end
+				end)
+			end
+		end)
+	end
+end
+
+local function applyNoCooldown(enable)
+	CdEnabled = enable
+
+	if enable then
+		if type(PlayerProfile) == "table" and type(PlayerProfile.skill_info) == "table" then
+			local dash = PlayerProfile.skill_info["Dash"]
+			if type(dash) == "table" then
+				pcall(function()
+					dash.Cooldown = 0
+				end)
+			end
+		end
+		if type(Skill_Info) == "table" and type(Skill_Info["Dash"]) == "table" then
+			pcall(function()
+				Skill_Info["Dash"].Cooldown = 0
+			end)
+		end
+		if type(gameSettings) == "table" then
+			pcall(function()
+				gameSettings.defaultSkillCooldown = 0
+				gameSettings.CooldownGroupShare = 0
+			end)
+		end
+		if type(manage_cd) == "table" and originalValues.origSetSkillCd then
+			manage_cd.set_skill_cd = function(player, skillName, duration, ...)
+				if CdEnabled then
+					return originalValues.origSetSkillCd(player, skillName, 0, ...)
+				end
+				return originalValues.origSetSkillCd(player, skillName, duration, ...)
+			end
+		end
+		zeroShc(LocalPlayer.Character)
+	else
+		if type(PlayerProfile) == "table" and type(PlayerProfile.skill_info) == "table" then
+			local dash = PlayerProfile.skill_info["Dash"]
+			if type(dash) == "table" and originalValues.dashCooldown ~= nil then
+				pcall(function()
+					dash.Cooldown = originalValues.dashCooldown
+				end)
+			end
+		end
+		if type(Skill_Info) == "table" and type(Skill_Info["Dash"]) == "table" and originalValues.skillInfoCooldown ~= nil then
+			pcall(function()
+				Skill_Info["Dash"].Cooldown = originalValues.skillInfoCooldown
+			end)
+		end
+		if type(gameSettings) == "table" then
+			pcall(function()
+				if originalValues.defaultSkillCooldown ~= nil then
+					gameSettings.defaultSkillCooldown = originalValues.defaultSkillCooldown
+				end
+				if originalValues.CooldownGroupShare ~= nil then
+					gameSettings.CooldownGroupShare = originalValues.CooldownGroupShare
+				end
+			end)
+		end
+		if type(manage_cd) == "table" and originalValues.origSetSkillCd then
+			manage_cd.set_skill_cd = originalValues.origSetSkillCd
+		end
+		if shcConnection then
+			shcConnection:Disconnect()
+			shcConnection = nil
+		end
+	end
+end
+
+LocalPlayer.CharacterAdded:Connect(function(char)
+	if shcConnection then
+		shcConnection:Disconnect()
+		shcConnection = nil
+	end
+	if CdEnabled then
+		char:WaitForChild("SHC", 5)
+		zeroShc(char)
+	end
+end)
+
+-- ============================================================================
+-- 3. LÓGICA DE KILL AURA POR RADIO Y % DE VIDA (VALORES LOCALES A 0)
+-- ============================================================================
+local KillAuraEnabled = false
+local AuraRadius = 25          -- studs (5 a 100)
+local HpPercentThreshold = 50  -- % máximo de vida para igualar valores a 0 (1 a 100)
+local lastScanTick = 0
+local scanInterval = 0.15
+
+local function getPlayerOrigin()
+	local char = LocalPlayer.Character
+	if not char then
+		return nil
+	end
+	local root = char:FindFirstChild("HumanoidRootPart")
+		or char.PrimaryPart
+		or char:FindFirstChildWhichIsA("BasePart")
+	return root and root.Position or nil
+end
+
+local function getNpcPosition(model)
+	if not model then
+		return nil
+	end
+	local root = model:FindFirstChild("HumanoidRootPart")
+		or model.PrimaryPart
+		or model:FindFirstChildWhichIsA("BasePart")
+	return root and root.Position or nil
+end
+
+local function isValidNpc(model, hum)
+	if not model or not hum or hum.MaxHealth <= 0 then
+		return false
+	end
+	if Players:GetPlayerFromCharacter(model) ~= nil then
+		return false
+	end
+	local lowName = string.lower(model.Name)
+	if string.find(lowName, "statue", 1, true) or hum.MaxHealth >= 999999 then
+		return false
+	end
+	if model:GetAttribute("IdleNpc") == true then
+		return false
+	end
+	return true
+end
+
+local function zeroNpcValues(model, hum)
+	pcall(function()
+		hum.Health = 0
+	end)
+
+	for _, desc in ipairs(model:GetDescendants()) do
+		if desc:IsA("NumberValue") or desc:IsA("IntValue") then
+			local n = string.lower(desc.Name)
+			if string.find(n, "hp", 1, true) or string.find(n, "health", 1, true) then
+				pcall(function()
+					desc.Value = 0
+				end)
+			end
+		end
+	end
+end
+
+local function runAuraPass()
+	local origin = getPlayerOrigin()
+	if not origin then
+		return
+	end
+
+	local humanoidsFolder = Workspace:FindFirstChild("Humanoids")
+	local pool = humanoidsFolder and humanoidsFolder:GetDescendants() or Workspace:GetDescendants()
+
+	for _, desc in ipairs(pool) do
+		if desc:IsA("Humanoid") then
+			local model = desc.Parent
+			if isValidNpc(model, desc) and desc.Health > 0 then
+				local pos = getNpcPosition(model)
+				if pos then
+					local dist = (pos - origin).Magnitude
+					local hpPct = (desc.Health / desc.MaxHealth) * 100
+					if dist <= AuraRadius and hpPct <= HpPercentThreshold then
+						zeroNpcValues(model, desc)
+					end
+				end
+			end
+		end
+	end
+end
+
+-- ============================================================================
+-- 4. INTERFAZ OSCURA "MAESTRO DE EL PENSAMIENTO" (CATEGORÍA PLAYER)
+-- ============================================================================
+local parentContainer = (pcall(function()
+	return CoreGui
+end) and CoreGui) or LocalPlayer:WaitForChild("PlayerGui")
+local oldGui = parentContainer:FindFirstChild("MaestroDeElPensamiento_UI")
+if oldGui then
+	oldGui:Destroy()
+end
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "MaestroDeElPensamiento_UI"
+screenGui.ResetOnSpawn = false
+screenGui.Parent = parentContainer
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Name = "MainFrame"
+mainFrame.Size = UDim2.new(0, 380, 0, 280)
+mainFrame.Position = UDim2.new(0.5, -190, 0.4, -140)
+mainFrame.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+mainFrame.BorderSizePixel = 0
+mainFrame.Active = true
+mainFrame.Parent = screenGui
+
+Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 8)
+local mainStroke = Instance.new("UIStroke", mainFrame)
+mainStroke.Color = Color3.fromRGB(38, 38, 46)
+mainStroke.Thickness = 1.2
+
+local topBar = Instance.new("Frame")
+topBar.Name = "TopBar"
+topBar.Size = UDim2.new(1, 0, 0, 36)
+topBar.BackgroundColor3 = Color3.fromRGB(24, 24, 30)
+topBar.BorderSizePixel = 0
+topBar.Parent = mainFrame
+Instance.new("UICorner", topBar).CornerRadius = UDim.new(0, 8)
+
+local titleLabel = Instance.new("TextLabel")
+titleLabel.Name = "Title"
+titleLabel.Size = UDim2.new(1, -44, 1, 0)
+titleLabel.Position = UDim2.new(0, 12, 0, 0)
+titleLabel.BackgroundTransparency = 1
+titleLabel.Font = Enum.Font.GothamBold
+titleLabel.Text = "Maestro de el Pensamiento"
+titleLabel.TextColor3 = Color3.fromRGB(230, 230, 235)
+titleLabel.TextSize = 13
+titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+titleLabel.Parent = topBar
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Name = "CloseBtn"
+closeBtn.Size = UDim2.new(0, 28, 0, 26)
+closeBtn.Position = UDim2.new(1, -34, 0, 5)
+closeBtn.BackgroundColor3 = Color3.fromRGB(32, 32, 38)
+closeBtn.Text = "X"
+closeBtn.TextColor3 = Color3.fromRGB(190, 190, 200)
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 12
+closeBtn.BorderSizePixel = 0
+closeBtn.Parent = topBar
+Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
+closeBtn.MouseButton1Click:Connect(function()
+	screenGui.Enabled = not screenGui.Enabled
+end)
+
+local dragging, dragStart, startPos
+topBar.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragStart = input.Position
+		startPos = mainFrame.Position
+	end
+end)
+UserInputService.InputChanged:Connect(function(input)
+	if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+		local delta = input.Position - dragStart
+		mainFrame.Position = UDim2.new(
+			startPos.X.Scale,
+			startPos.X.Offset + delta.X,
+			startPos.Y.Scale,
+			startPos.Y.Offset + delta.Y
+		)
+	end
+end)
+UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = false
+	end
+end)
+
+local content = Instance.new("Frame")
+content.Name = "Content"
+content.Size = UDim2.new(1, -20, 1, -46)
+content.Position = UDim2.new(0, 10, 0, 42)
+content.BackgroundTransparency = 1
+content.Parent = mainFrame
+
+local categoryLabel = Instance.new("TextLabel")
+categoryLabel.Name = "Category_Player"
+categoryLabel.Size = UDim2.new(1, 0, 0, 20)
+categoryLabel.BackgroundTransparency = 1
+categoryLabel.Font = Enum.Font.GothamBold
+categoryLabel.Text = "• PLAYER"
+categoryLabel.TextColor3 = Color3.fromRGB(110, 140, 235)
+categoryLabel.TextSize = 11
+categoryLabel.TextXAlignment = Enum.TextXAlignment.Left
+categoryLabel.Parent = content
+
+local function createCheckboxRow(yPos, text)
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, 0, 0, 38)
+	row.Position = UDim2.new(0, 0, 0, yPos)
+	row.BackgroundColor3 = Color3.fromRGB(24, 24, 30)
+	row.BorderSizePixel = 0
+	row.Parent = content
+	Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
+
+	local rowStroke = Instance.new("UIStroke", row)
+	rowStroke.Color = Color3.fromRGB(36, 36, 46)
+	rowStroke.Thickness = 1
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(1, -48, 1, 0)
+	lbl.Position = UDim2.new(0, 12, 0, 0)
+	lbl.BackgroundTransparency = 1
+	lbl.Font = Enum.Font.GothamMedium
+	lbl.Text = text
+	lbl.TextColor3 = Color3.fromRGB(210, 210, 220)
+	lbl.TextSize = 12
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.Parent = row
+
+	local box = Instance.new("TextButton")
+	box.Size = UDim2.new(0, 22, 0, 22)
+	box.Position = UDim2.new(1, -34, 0.5, -11)
+	box.BackgroundColor3 = Color3.fromRGB(14, 14, 18)
+	box.Text = ""
+	box.BorderSizePixel = 0
+	box.Parent = row
+	Instance.new("UICorner", box).CornerRadius = UDim.new(0, 4)
+
+	local boxStroke = Instance.new("UIStroke", box)
+	boxStroke.Color = Color3.fromRGB(52, 52, 66)
+	boxStroke.Thickness = 1.2
+
+	local fill = Instance.new("Frame")
+	fill.Size = UDim2.new(0, 12, 0, 12)
+	fill.Position = UDim2.new(0.5, -6, 0.5, -6)
+	fill.BackgroundColor3 = Color3.fromRGB(80, 140, 255)
+	fill.BorderSizePixel = 0
+	fill.Visible = false
+	fill.Parent = box
+	Instance.new("UICorner", fill).CornerRadius = UDim.new(0, 2)
+
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, -38, 1, 0)
+	btn.BackgroundTransparency = 1
+	btn.Text = ""
+	btn.Parent = row
+
+	local function setVisual(active)
+		fill.Visible = active
+		boxStroke.Color = active and Color3.fromRGB(80, 140, 255) or Color3.fromRGB(52, 52, 66)
+		row.BackgroundColor3 = active and Color3.fromRGB(28, 31, 42) or Color3.fromRGB(24, 24, 30)
+	end
+
+	return row, box, btn, setVisual
+end
+
+-- Casilla 1: Cooldown en 0
+local _, cdBox, cdBtn, setCdVisual = createCheckboxRow(24, "Cooldown en 0 (Dash / Skills)")
+local function toggleCd()
+	local nextState = not CdEnabled
+	setCdVisual(nextState)
+	applyNoCooldown(nextState)
+end
+cdBox.MouseButton1Click:Connect(toggleCd)
+cdBtn.MouseButton1Click:Connect(toggleCd)
+
+-- Casilla 2: Kill Aura
+local _, auraBox, auraBtn, setAuraVisual = createCheckboxRow(68, "Kill Aura (Radio + % Vida -> HP 0)")
+local function toggleAura()
+	KillAuraEnabled = not KillAuraEnabled
+	setAuraVisual(KillAuraEnabled)
+end
+auraBox.MouseButton1Click:Connect(toggleAura)
+auraBtn.MouseButton1Click:Connect(toggleAura)
+
+-- Helper de Barra Deslizable (Slider)
+local function createSlider(yPos, labelPrefix, suffix, minVal, maxVal, initialVal, onChanged)
+	local frame = Instance.new("Frame")
+	frame.Size = UDim2.new(1, 0, 0, 50)
+	frame.Position = UDim2.new(0, 0, 0, yPos)
+	frame.BackgroundColor3 = Color3.fromRGB(24, 24, 30)
+	frame.BorderSizePixel = 0
+	frame.Parent = content
+	Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 6)
+
+	local fStroke = Instance.new("UIStroke", frame)
+	fStroke.Color = Color3.fromRGB(36, 36, 46)
+	fStroke.Thickness = 1
+
+	local header = Instance.new("TextLabel")
+	header.Size = UDim2.new(1, -20, 0, 20)
+	header.Position = UDim2.new(0, 10, 0, 4)
+	header.BackgroundTransparency = 1
+	header.Font = Enum.Font.GothamMedium
+	header.Text = labelPrefix .. ": " .. tostring(initialVal) .. suffix
+	header.TextColor3 = Color3.fromRGB(215, 215, 225)
+	header.TextSize = 11
+	header.TextXAlignment = Enum.TextXAlignment.Left
+	header.Parent = frame
+
+	local track = Instance.new("Frame")
+	track.Size = UDim2.new(1, -20, 0, 8)
+	track.Position = UDim2.new(0, 10, 0, 31)
+	track.BackgroundColor3 = Color3.fromRGB(14, 14, 18)
+	track.BorderSizePixel = 0
+	track.Parent = frame
+	Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
+
+	local ratio = math.clamp((initialVal - minVal) / (maxVal - minVal), 0, 1)
+	local fillBar = Instance.new("Frame")
+	fillBar.Size = UDim2.new(ratio, 0, 1, 0)
+	fillBar.BackgroundColor3 = Color3.fromRGB(80, 140, 255)
+	fillBar.BorderSizePixel = 0
+	fillBar.Parent = track
+	Instance.new("UICorner", fillBar).CornerRadius = UDim.new(1, 0)
+
+	local sliding = false
+	local function updateFromX(xPos)
+		local rel = math.clamp((xPos - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
+		local val = math.floor(minVal + rel * (maxVal - minVal) + 0.5)
+		local norm = (val - minVal) / (maxVal - minVal)
+		fillBar.Size = UDim2.new(norm, 0, 1, 0)
+		header.Text = labelPrefix .. ": " .. tostring(val) .. suffix
+		onChanged(val)
+	end
+
+	track.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			sliding = true
+			updateFromX(input.Position.X)
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			updateFromX(input.Position.X)
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			sliding = false
+		end
+	end)
+end
+
+createSlider(112, "Radio de detección", " studs", 5, 100, AuraRadius, function(val)
+	AuraRadius = val
+end)
+
+createSlider(168, "Umbral de vida (HP %)", "%", 1, 100, HpPercentThreshold, function(val)
+	HpPercentThreshold = val
+end)
+
+RunService.Heartbeat:Connect(function()
+	if not KillAuraEnabled then
+		return
+	end
+	local now = os.clock()
+	if now - lastScanTick < scanInterval then
+		return
+	end
+	lastScanTick = now
+	runAuraPass()
+end)
