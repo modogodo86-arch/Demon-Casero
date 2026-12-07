@@ -1,5 +1,5 @@
 -- Nombre del script: Maestro de el Pensamiento
--- Categoría: Player (No CD + Kill Aura + Inf Stamina + Inf Jump)
+-- Categoría: Player (Solo CD Dash & Block + Kill Aura + Inf Stamina + Inf Jump)
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -34,39 +34,103 @@ local Skill_Info = safeRequire(
 		and globalFolder.PlayerProfile:FindFirstChild("Skill_Info")
 )
 local manage_cd = safeRequire(subsetsGameplay and subsetsGameplay:FindFirstChild("manage_cd"))
-local gameSettings = safeRequire(globalFolder and globalFolder:FindFirstChild("gameSettings"))
 
 -- ============================================================================
--- 2. LÓGICA DE COOLDOWN A 0
+-- 2. LÓGICA DE COOLDOWN EN 0 (SOLO DASH Y BLOCKING)
 -- ============================================================================
 local CdEnabled = false
 local shcConnection = nil
-local originalValues = {
-	dashCooldown = nil,
-	skillInfoCooldown = nil,
-	defaultSkillCooldown = nil,
-	CooldownGroupShare = nil,
+local TARGET_SKILLS = {
+	Dash = true,
+	Blocking = true,
+	Block = true,
+}
+
+local function isDashOrBlockName(name)
+	if type(name) ~= "string" then
+		return false
+	end
+	if TARGET_SKILLS[name] then
+		return true
+	end
+	local low = string.lower(name)
+	return string.find(low, "dash", 1, true) ~= nil or string.find(low, "block", 1, true) ~= nil
+end
+
+local savedCooldowns = {
+	profile = {},
+	skillInfo = {},
 	origSetSkillCd = nil,
 }
 
-if type(PlayerProfile) == "table" and type(PlayerProfile.skill_info) == "table" then
-	local dash = PlayerProfile.skill_info["Dash"]
-	if type(dash) == "table" then
-		originalValues.dashCooldown = dash.Cooldown
+local function captureAndSetCooldowns(enable)
+	local profileDict = (type(PlayerProfile) == "table" and type(PlayerProfile.skill_info) == "table")
+		and PlayerProfile.skill_info
+		or nil
+	local infoDict = (type(Skill_Info) == "table") and Skill_Info or nil
+
+	if enable then
+		if profileDict then
+			for k, v in pairs(profileDict) do
+				if type(v) == "table" and type(v.Cooldown) == "number" and isDashOrBlockName(k) then
+					if savedCooldowns.profile[k] == nil then
+						savedCooldowns.profile[k] = v.Cooldown
+					end
+					pcall(function()
+						v.Cooldown = 0
+					end)
+				end
+			end
+		end
+		if infoDict then
+			for k, v in pairs(infoDict) do
+				if type(v) == "table" and type(v.Cooldown) == "number" and isDashOrBlockName(k) then
+					if savedCooldowns.skillInfo[k] == nil then
+						savedCooldowns.skillInfo[k] = v.Cooldown
+					end
+					pcall(function()
+						v.Cooldown = 0
+					end)
+				end
+			end
+		end
+	else
+		if profileDict then
+			for k, origVal in pairs(savedCooldowns.profile) do
+				local entry = profileDict[k]
+				if type(entry) == "table" then
+					pcall(function()
+						entry.Cooldown = origVal
+					end)
+				end
+			end
+		end
+		if infoDict then
+			for k, origVal in pairs(savedCooldowns.skillInfo) do
+				local entry = infoDict[k]
+				if type(entry) == "table" then
+					pcall(function()
+						entry.Cooldown = origVal
+					end)
+				end
+			end
+		end
+		table.clear(savedCooldowns.profile)
+		table.clear(savedCooldowns.skillInfo)
 	end
 end
-if type(Skill_Info) == "table" and type(Skill_Info["Dash"]) == "table" then
-	originalValues.skillInfoCooldown = Skill_Info["Dash"].Cooldown
-end
-if type(gameSettings) == "table" then
-	originalValues.defaultSkillCooldown = gameSettings.defaultSkillCooldown
-	originalValues.CooldownGroupShare = gameSettings.CooldownGroupShare
-end
+
 if type(manage_cd) == "table" and type(manage_cd.set_skill_cd) == "function" then
-	originalValues.origSetSkillCd = manage_cd.set_skill_cd
+	savedCooldowns.origSetSkillCd = manage_cd.set_skill_cd
+	manage_cd.set_skill_cd = function(player, skillName, duration, ...)
+		if CdEnabled and isDashOrBlockName(skillName) then
+			return savedCooldowns.origSetSkillCd(player, skillName, 0, ...)
+		end
+		return savedCooldowns.origSetSkillCd(player, skillName, duration, ...)
+	end
 end
 
-local function zeroShc(character)
+local function zeroDashBlockShc(character)
 	if not character or not CdEnabled then
 		return
 	end
@@ -76,7 +140,7 @@ local function zeroShc(character)
 	end
 
 	for _, child in ipairs(shc:GetChildren()) do
-		if child:IsA("NumberValue") then
+		if child:IsA("NumberValue") and isDashOrBlockName(child.Name) then
 			child.Value = 0
 			child:SetAttribute("Started", 0)
 		end
@@ -84,7 +148,7 @@ local function zeroShc(character)
 
 	if not shcConnection then
 		shcConnection = shc.ChildAdded:Connect(function(child)
-			if CdEnabled and child:IsA("NumberValue") then
+			if CdEnabled and child:IsA("NumberValue") and isDashOrBlockName(child.Name) then
 				task.defer(function()
 					if child and child.Parent and CdEnabled then
 						child.Value = 0
@@ -96,69 +160,15 @@ local function zeroShc(character)
 	end
 end
 
-local function applyNoCooldown(enable)
+local function applyNoDashBlockCooldown(enable)
 	CdEnabled = enable
+	captureAndSetCooldowns(enable)
 
 	if enable then
-		if type(PlayerProfile) == "table" and type(PlayerProfile.skill_info) == "table" then
-			local dash = PlayerProfile.skill_info["Dash"]
-			if type(dash) == "table" then
-				pcall(function()
-					dash.Cooldown = 0
-				end)
-			end
-		end
-		if type(Skill_Info) == "table" and type(Skill_Info["Dash"]) == "table" then
-			pcall(function()
-				Skill_Info["Dash"].Cooldown = 0
-			end)
-		end
-		if type(gameSettings) == "table" then
-			pcall(function()
-				gameSettings.defaultSkillCooldown = 0
-				gameSettings.CooldownGroupShare = 0
-			end)
-		end
-		if type(manage_cd) == "table" and originalValues.origSetSkillCd then
-			manage_cd.set_skill_cd = function(player, skillName, duration, ...)
-				if CdEnabled then
-					return originalValues.origSetSkillCd(player, skillName, 0, ...)
-				end
-				return originalValues.origSetSkillCd(player, skillName, duration, ...)
-			end
-		end
-		zeroShc(LocalPlayer.Character)
-	else
-		if type(PlayerProfile) == "table" and type(PlayerProfile.skill_info) == "table" then
-			local dash = PlayerProfile.skill_info["Dash"]
-			if type(dash) == "table" and originalValues.dashCooldown ~= nil then
-				pcall(function()
-					dash.Cooldown = originalValues.dashCooldown
-				end)
-			end
-		end
-		if type(Skill_Info) == "table" and type(Skill_Info["Dash"]) == "table" and originalValues.skillInfoCooldown ~= nil then
-			pcall(function()
-				Skill_Info["Dash"].Cooldown = originalValues.skillInfoCooldown
-			end)
-		end
-		if type(gameSettings) == "table" then
-			pcall(function()
-				if originalValues.defaultSkillCooldown ~= nil then
-					gameSettings.defaultSkillCooldown = originalValues.defaultSkillCooldown
-				end
-				if originalValues.CooldownGroupShare ~= nil then
-					gameSettings.CooldownGroupShare = originalValues.CooldownGroupShare
-				end
-			end)
-		end
-		if type(manage_cd) == "table" and originalValues.origSetSkillCd then
-			manage_cd.set_skill_cd = originalValues.origSetSkillCd
-		end
-		if shcConnection then
-			shcConnection:Disconnect()
-			shcConnection = nil
-		end
+		zeroDashBlockShc(LocalPlayer.Character)
+	elseif shcConnection then
+		shcConnection:Disconnect()
+		shcConnection = nil
 	end
 end
 
@@ -168,8 +178,9 @@ LocalPlayer.CharacterAdded:Connect(function(char)
 		shcConnection = nil
 	end
 	if CdEnabled then
+		captureAndSetCooldowns(true)
 		char:WaitForChild("SHC", 5)
-		zeroShc(char)
+		zeroDashBlockShc(char)
 	end
 end)
 
@@ -432,7 +443,7 @@ topBar.InputBegan:Connect(function(input)
 	end
 end)
 UserInputService.InputChanged:Connect(function(input)
-	if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+	if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType.Touch) then
 		local delta = input.Position - dragStart
 		mainFrame.Position = UDim2.new(
 			startPos.X.Scale,
@@ -527,12 +538,12 @@ local function createCheckboxRow(yPos, text)
 	return row, box, btn, setVisual
 end
 
--- Casilla 1: Cooldown en 0
-local _, cdBox, cdBtn, setCdVisual = createCheckboxRow(24, "Cooldown en 0 (Dash / Skills)")
+-- Casilla 1: Solo CD de Dash y Block en 0
+local _, cdBox, cdBtn, setCdVisual = createCheckboxRow(24, "Cooldown en 0 (Solo Dash & Block)")
 local function toggleCd()
 	local nextState = not CdEnabled
 	setCdVisual(nextState)
-	applyNoCooldown(nextState)
+	applyNoDashBlockCooldown(nextState)
 end
 cdBox.MouseButton1Click:Connect(toggleCd)
 cdBtn.MouseButton1Click:Connect(toggleCd)
