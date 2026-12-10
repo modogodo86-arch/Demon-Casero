@@ -1,11 +1,12 @@
 -- Nombre del script: Maestro de el Pensamiento
--- Categoría: Player (Solo CD Dash & Block + Kill Aura + Inf Stamina + Inf Jump)
+-- Categoría: Player (Solo CD Dash & Block + Siempre de Día sin Niebla/Fog + Kill Aura + Inf Stamina + Inf Jump + Botón Flotante)
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
+local Lighting = game:GetService("Lighting")
 local CoreGui = game:GetService("CoreGui")
 
 local LocalPlayer = Players.LocalPlayer
@@ -275,11 +276,105 @@ local function runAuraPass()
 end
 
 -- ============================================================================
--- 4. LÓGICA DE INF STAMINA (COSTO STAMINA = 0 + RECARGA) E INF JUMP
+-- 4. LÓGICA DE INF STAMINA, INF JUMP Y SIEMPRE DE DÍA (SIN NIEBLA / FOG)
 -- ============================================================================
 local InfStaminaEnabled = false
 local InfJumpEnabled = false
+local AlwaysDayEnabled = false
 local savedStaminaCosts = {}
+local savedLighting = {
+	ClockTime = Lighting.ClockTime,
+	Brightness = Lighting.Brightness,
+	FogStart = Lighting.FogStart,
+	FogEnd = Lighting.FogEnd,
+	GlobalShadows = Lighting.GlobalShadows,
+	Atmospheres = {},
+}
+local clockConnection = nil
+
+local function clearFogAndAtmosphere(enable)
+	if enable then
+		for _, child in ipairs(Lighting:GetChildren()) do
+			if child:IsA("Atmosphere") then
+				if savedLighting.Atmospheres[child] == nil then
+					savedLighting.Atmospheres[child] = {
+						Density = child.Density,
+						Haze = child.Haze,
+						Glare = child.Glare,
+					}
+				end
+				pcall(function()
+					child.Density = 0
+					child.Haze = 0
+					child.Glare = 0
+				end)
+			end
+		end
+		pcall(function()
+			Lighting.FogStart = 1e6
+			Lighting.FogEnd = 1e6
+		end)
+	else
+		for atm, props in pairs(savedLighting.Atmospheres) do
+			if atm and atm.Parent then
+				pcall(function()
+					atm.Density = props.Density
+					atm.Haze = props.Haze
+					atm.Glare = props.Glare
+				end)
+			end
+		end
+		table.clear(savedLighting.Atmospheres)
+		pcall(function()
+			Lighting.FogStart = savedLighting.FogStart
+			Lighting.FogEnd = savedLighting.FogEnd
+		end)
+	end
+end
+
+local function enforceDaytime()
+	if not AlwaysDayEnabled then
+		return
+	end
+	pcall(function()
+		Lighting.ClockTime = 12
+		Lighting.Brightness = math.max(Lighting.Brightness, 2)
+		Lighting.FogStart = 1e6
+		Lighting.FogEnd = 1e6
+		Lighting.GlobalShadows = false
+	end)
+	clearFogAndAtmosphere(true)
+end
+
+local function applyAlwaysDay(enable)
+	AlwaysDayEnabled = enable
+	if enable then
+		savedLighting.ClockTime = Lighting.ClockTime
+		savedLighting.Brightness = Lighting.Brightness
+		savedLighting.FogStart = Lighting.FogStart
+		savedLighting.FogEnd = Lighting.FogEnd
+		savedLighting.GlobalShadows = Lighting.GlobalShadows
+		enforceDaytime()
+		if not clockConnection then
+			clockConnection = Lighting:GetPropertyChangedSignal("ClockTime"):Connect(function()
+				if AlwaysDayEnabled and Lighting.ClockTime ~= 12 then
+					Lighting.ClockTime = 12
+				end
+			end)
+		end
+	else
+		if clockConnection then
+			clockConnection:Disconnect()
+			clockConnection = nil
+		end
+		clearFogAndAtmosphere(false)
+		pcall(function()
+			Lighting.ClockTime = savedLighting.ClockTime
+			Lighting.Brightness = savedLighting.Brightness
+			Lighting.GlobalShadows = savedLighting.GlobalShadows
+		end)
+	end
+end
 
 local function setSkillStaminaCostsZero(enable)
 	local tablesToScan = {}
@@ -369,7 +464,7 @@ UserInputService.JumpRequest:Connect(function()
 end)
 
 -- ============================================================================
--- 5. INTERFAZ OSCURA "MAESTRO DE EL PENSAMIENTO" (CATEGORÍA PLAYER)
+-- 5. INTERFAZ OSCURA "MAESTRO DE EL PENSAMIENTO" + BOTÓN FLOTANTE INDEPENDIENTE
 -- ============================================================================
 local parentContainer = (pcall(function()
 	return CoreGui
@@ -384,19 +479,84 @@ screenGui.Name = "MaestroDeElPensamiento_UI"
 screenGui.ResetOnSpawn = false
 screenGui.Parent = parentContainer
 
+-- UI independiente: solo un botón flotante para abrir/minimizar la ventana principal
+local toggleGui = Instance.new("ScreenGui")
+toggleGui.Name = "MaestroDeElPensamiento_ToggleUI"
+toggleGui.ResetOnSpawn = false
+toggleGui.Parent = parentContainer
+
+local floatBtn = Instance.new("TextButton")
+floatBtn.Name = "OpenMenuButton"
+floatBtn.Size = UDim2.new(0, 56, 0, 34)
+floatBtn.Position = UDim2.new(0, 18, 0.5, -17)
+floatBtn.BackgroundColor3 = Color3.fromRGB(24, 24, 30)
+floatBtn.Text = "MP"
+floatBtn.TextColor3 = Color3.fromRGB(110, 140, 235)
+floatBtn.Font = Enum.Font.GothamBold
+floatBtn.TextSize = 13
+floatBtn.BorderSizePixel = 0
+floatBtn.Active = true
+floatBtn.Parent = toggleGui
+Instance.new("UICorner", floatBtn).CornerRadius = UDim.new(0, 8)
+
+local floatStroke = Instance.new("UIStroke", floatBtn)
+floatStroke.Color = Color3.fromRGB(80, 140, 255)
+floatStroke.Thickness = 1.3
+
 local mainFrame = Instance.new("Frame")
 mainFrame.Name = "MainFrame"
-mainFrame.Size = UDim2.new(0, 380, 0, 368)
-mainFrame.Position = UDim2.new(0.5, -190, 0.35, -184)
+mainFrame.Size = UDim2.new(0, 380, 0, 412)
+mainFrame.Position = UDim2.new(0.5, -190, 0.3, -206)
 mainFrame.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
 mainFrame.BorderSizePixel = 0
 mainFrame.Active = true
+mainFrame.Visible = true
 mainFrame.Parent = screenGui
 
 Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 8)
 local mainStroke = Instance.new("UIStroke", mainFrame)
 mainStroke.Color = Color3.fromRGB(38, 38, 46)
 mainStroke.Thickness = 1.2
+
+local function syncMenuState(isOpen)
+	mainFrame.Visible = isOpen
+	floatBtn.TextColor3 = isOpen and Color3.fromRGB(110, 140, 235) or Color3.fromRGB(220, 225, 240)
+end
+
+-- Arrastrar botón flotante sin disparar el clic al moverlo
+local floatDragging, floatDragStart, floatStartPos, floatMoved
+floatBtn.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		floatDragging = true
+		floatMoved = false
+		floatDragStart = input.Position
+		floatStartPos = floatBtn.Position
+	end
+end)
+UserInputService.InputChanged:Connect(function(input)
+	if floatDragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+		local delta = input.Position - floatDragStart
+		if delta.Magnitude > 5 then
+			floatMoved = true
+		end
+		floatBtn.Position = UDim2.new(
+			floatStartPos.X.Scale,
+			floatStartPos.X.Offset + delta.X,
+			floatStartPos.Y.Scale,
+			floatStartPos.Y.Offset + delta.Y
+		)
+	end
+end)
+UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		if floatDragging then
+			floatDragging = false
+			if not floatMoved then
+				syncMenuState(not mainFrame.Visible)
+			end
+		end
+	end
+end)
 
 local topBar = Instance.new("Frame")
 topBar.Name = "TopBar"
@@ -408,7 +568,7 @@ Instance.new("UICorner", topBar).CornerRadius = UDim.new(0, 8)
 
 local titleLabel = Instance.new("TextLabel")
 titleLabel.Name = "Title"
-titleLabel.Size = UDim2.new(1, -44, 1, 0)
+titleLabel.Size = UDim2.new(1, -76, 1, 0)
 titleLabel.Position = UDim2.new(0, 12, 0, 0)
 titleLabel.BackgroundTransparency = 1
 titleLabel.Font = Enum.Font.GothamBold
@@ -417,6 +577,22 @@ titleLabel.TextColor3 = Color3.fromRGB(230, 230, 235)
 titleLabel.TextSize = 13
 titleLabel.TextXAlignment = Enum.TextXAlignment.Left
 titleLabel.Parent = topBar
+
+local minBtn = Instance.new("TextButton")
+minBtn.Name = "MinBtn"
+minBtn.Size = UDim2.new(0, 28, 0, 26)
+minBtn.Position = UDim2.new(1, -66, 0, 5)
+minBtn.BackgroundColor3 = Color3.fromRGB(32, 32, 38)
+minBtn.Text = "-"
+minBtn.TextColor3 = Color3.fromRGB(190, 190, 200)
+minBtn.Font = Enum.Font.GothamBold
+minBtn.TextSize = 14
+minBtn.BorderSizePixel = 0
+minBtn.Parent = topBar
+Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 6)
+minBtn.MouseButton1Click:Connect(function()
+	syncMenuState(false)
+end)
 
 local closeBtn = Instance.new("TextButton")
 closeBtn.Name = "CloseBtn"
@@ -431,7 +607,7 @@ closeBtn.BorderSizePixel = 0
 closeBtn.Parent = topBar
 Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
 closeBtn.MouseButton1Click:Connect(function()
-	screenGui.Enabled = not screenGui.Enabled
+	syncMenuState(false)
 end)
 
 local dragging, dragStart, startPos
@@ -443,7 +619,7 @@ topBar.InputBegan:Connect(function(input)
 	end
 end)
 UserInputService.InputChanged:Connect(function(input)
-	if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType.Touch) then
+	if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
 		local delta = input.Position - dragStart
 		mainFrame.Position = UDim2.new(
 			startPos.X.Scale,
@@ -576,6 +752,16 @@ end
 jumpBox.MouseButton1Click:Connect(toggleJump)
 jumpBtn.MouseButton1Click:Connect(toggleJump)
 
+-- Casilla 5: Siempre de Día (Sin Niebla / Fog)
+local _, dayBox, dayBtn, setDayVisual = createCheckboxRow(200, "Siempre de Día (Sin Niebla / Fog)")
+local function toggleDay()
+	local nextState = not AlwaysDayEnabled
+	setDayVisual(nextState)
+	applyAlwaysDay(nextState)
+end
+dayBox.MouseButton1Click:Connect(toggleDay)
+dayBtn.MouseButton1Click:Connect(toggleDay)
+
 -- Helper de Barra Deslizable (Slider)
 local function createSlider(yPos, labelPrefix, suffix, minVal, maxVal, initialVal, onChanged)
 	local frame = Instance.new("Frame")
@@ -645,15 +831,19 @@ local function createSlider(yPos, labelPrefix, suffix, minVal, maxVal, initialVa
 	end)
 end
 
-createSlider(200, "Radio de detección", " studs", 5, 100, AuraRadius, function(val)
+createSlider(244, "Radio de detección", " studs", 5, 100, AuraRadius, function(val)
 	AuraRadius = val
 end)
 
-createSlider(256, "Umbral de vida (HP %)", "%", 1, 100, HpPercentThreshold, function(val)
+createSlider(300, "Umbral de vida (HP %)", "%", 1, 100, HpPercentThreshold, function(val)
 	HpPercentThreshold = val
 end)
 
 RunService.Heartbeat:Connect(function()
+	if AlwaysDayEnabled then
+		enforceDaytime()
+	end
+
 	if InfStaminaEnabled then
 		refillLocalStamina()
 	end
