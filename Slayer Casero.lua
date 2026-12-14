@@ -1,5 +1,5 @@
 -- Nombre del script: Maestro de el Pensamiento
--- Categoría: Player (Solo CD Dash & Block + Siempre de Día sin Niebla/Fog + Kill Aura + Inf Stamina + Inf Jump + Botón Flotante)
+-- Categoría: Player (Solo CD Dash & Block + Siempre de Día sin Niebla/Fog + Kill Aura + Inf Stamina + Inf Jump + Velocidad Caballo + Botón Flotante)
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -35,6 +35,7 @@ local Skill_Info = safeRequire(
 		and globalFolder.PlayerProfile:FindFirstChild("Skill_Info")
 )
 local manage_cd = safeRequire(subsetsGameplay and subsetsGameplay:FindFirstChild("manage_cd"))
+local Utility = safeRequire(globalFolder and globalFolder:FindFirstChild("Utility"))
 
 -- ============================================================================
 -- 2. LÓGICA DE COOLDOWN EN 0 (SOLO DASH Y BLOCKING)
@@ -276,12 +277,17 @@ local function runAuraPass()
 end
 
 -- ============================================================================
--- 4. LÓGICA DE INF STAMINA, INF JUMP Y SIEMPRE DE DÍA (SIN NIEBLA / FOG)
+-- 4. LÓGICA DE INF STAMINA, INF JUMP, SIEMPRE DE DÍA Y VELOCIDAD CABALLO
 -- ============================================================================
 local InfStaminaEnabled = false
 local InfJumpEnabled = false
 local AlwaysDayEnabled = false
+local HorseSpeedEnabled = false
+local HorseSpeedMult = 2 -- 1x a 5x
 local savedStaminaCosts = {}
+local staminaConn = nil
+local savedHorseWalkSpeeds = {} -- [Humanoid] = walkSpeedOriginal
+local horseSpeedConn = nil
 local savedLighting = {
 	ClockTime = Lighting.ClockTime,
 	Brightness = Lighting.Brightness,
@@ -291,6 +297,176 @@ local savedLighting = {
 	Atmospheres = {},
 }
 local clockConnection = nil
+
+local function getPlayerValuesFolder()
+	local valuesFolder = nil
+	if type(Utility) == "table" and type(Utility.getvaluesfolder) == "function" then
+		pcall(function()
+			valuesFolder = Utility.getvaluesfolder(LocalPlayer, true)
+		end)
+	end
+	if not valuesFolder then
+		local ps = ReplicatedStorage:FindFirstChild("Player_Service")
+		valuesFolder = ps and ps:FindFirstChild("Values") and ps.Values:FindFirstChild(LocalPlayer.Name)
+	end
+	return valuesFolder
+end
+
+local function findActiveHorseModel()
+	local valuesFolder = getPlayerValuesFolder()
+	local ridingObj = valuesFolder and valuesFolder:FindFirstChild("RidingHorse")
+	if ridingObj and ridingObj:IsA("ObjectValue") and ridingObj.Value and ridingObj.Value:IsA("Instance") then
+		return ridingObj.Value
+	end
+
+	local char = LocalPlayer.Character
+	if char then
+		for _, child in ipairs(char:GetChildren()) do
+			if child:IsA("Model") and string.find(string.lower(child.Name), "horse", 1, true) then
+				return child
+			end
+		end
+	end
+	return nil
+end
+
+local function getHorseTargetHumanoid()
+	local horseModel = findActiveHorseModel()
+	if horseModel then
+		local hum = horseModel:FindFirstChildOfClass("Humanoid")
+		if hum then
+			return hum
+		end
+	end
+	local char = LocalPlayer.Character
+	return char and char:FindFirstChildOfClass("Humanoid") or nil
+end
+
+local function restoreHorseSpeeds()
+	if horseSpeedConn then
+		horseSpeedConn:Disconnect()
+		horseSpeedConn = nil
+	end
+	for hum, origSpeed in pairs(savedHorseWalkSpeeds) do
+		if hum and hum.Parent then
+			pcall(function()
+				hum.WalkSpeed = origSpeed
+			end)
+		end
+	end
+	table.clear(savedHorseWalkSpeeds)
+end
+
+local function syncHorseSpeedNow()
+	if not HorseSpeedEnabled then
+		return
+	end
+	local horseModel = findActiveHorseModel()
+	if not horseModel then
+		return
+	end
+	local targetHum = getHorseTargetHumanoid()
+	if not targetHum or targetHum.Health <= 0 then
+		return
+	end
+
+	if savedHorseWalkSpeeds[targetHum] == nil then
+		savedHorseWalkSpeeds[targetHum] = targetHum.WalkSpeed
+	end
+
+	local baseSpeed = savedHorseWalkSpeeds[targetHum]
+	if type(baseSpeed) == "number" and baseSpeed > 0 then
+		local desired = baseSpeed * HorseSpeedMult
+		if math.abs(targetHum.WalkSpeed - desired) > 0.05 then
+			pcall(function()
+				targetHum.WalkSpeed = desired
+			end)
+		end
+	end
+
+	if horseSpeedConn then
+		horseSpeedConn:Disconnect()
+		horseSpeedConn = nil
+	end
+	horseSpeedConn = targetHum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
+		if not HorseSpeedEnabled or not findActiveHorseModel() then
+			return
+		end
+		local base = savedHorseWalkSpeeds[targetHum]
+		if type(base) == "number" and base > 0 then
+			local want = base * HorseSpeedMult
+			if math.abs(targetHum.WalkSpeed - want) > 0.05 then
+				pcall(function()
+					targetHum.WalkSpeed = want
+				end)
+			end
+		end
+	end)
+end
+
+local function applyHorseSpeedToggle(enable)
+	HorseSpeedEnabled = enable
+	if enable then
+		syncHorseSpeedNow()
+	else
+		restoreHorseSpeeds()
+	end
+end
+
+local function hookHorseEvents()
+	local valuesFolder = getPlayerValuesFolder()
+	if valuesFolder then
+		valuesFolder.ChildAdded:Connect(function(child)
+			if child.Name == "RidingHorse" then
+				task.defer(syncHorseSpeedNow)
+				if child:IsA("ObjectValue") then
+					child.Changed:Connect(function()
+						task.defer(syncHorseSpeedNow)
+					end)
+				end
+			end
+		end)
+		valuesFolder.ChildRemoved:Connect(function(child)
+			if child.Name == "RidingHorse" then
+				restoreHorseSpeeds()
+			end
+		end)
+		local existingRiding = valuesFolder:FindFirstChild("RidingHorse")
+		if existingRiding and existingRiding:IsA("ObjectValue") then
+			existingRiding.Changed:Connect(function()
+				task.defer(syncHorseSpeedNow)
+			end)
+		end
+	end
+
+	local function bindCharHorse(char)
+		if not char then return end
+		char.ChildAdded:Connect(function(child)
+			if child:IsA("Model") and string.find(string.lower(child.Name), "horse", 1, true) then
+				task.defer(syncHorseSpeedNow)
+			end
+		end)
+		char.ChildRemoved:Connect(function(child)
+			if child:IsA("Model") and string.find(string.lower(child.Name), "horse", 1, true) then
+				task.defer(function()
+					if not findActiveHorseModel() then
+						restoreHorseSpeeds()
+					end
+				end)
+			end
+		end)
+	end
+
+	if LocalPlayer.Character then
+		bindCharHorse(LocalPlayer.Character)
+	end
+	LocalPlayer.CharacterAdded:Connect(function(char)
+		restoreHorseSpeeds()
+		bindCharHorse(char)
+	end)
+end
+
+hookHorseEvents()
 
 local function clearFogAndAtmosphere(enable)
 	if enable then
@@ -376,6 +552,17 @@ local function applyAlwaysDay(enable)
 	end
 end
 
+local function getPlayerStaminaObject()
+	local valuesFolder = getPlayerValuesFolder()
+	if valuesFolder then
+		local st = valuesFolder:FindFirstChild("Stamina")
+		if st and st:IsA("ValueBase") then
+			return st
+		end
+	end
+	return nil
+end
+
 local function setSkillStaminaCostsZero(enable)
 	local tablesToScan = {}
 	if type(PlayerProfile) == "table" and type(PlayerProfile.skill_info) == "table" then
@@ -415,36 +602,42 @@ local function refillLocalStamina()
 		return
 	end
 
-	local playerService = ReplicatedStorage:FindFirstChild("Player_Service")
-	local valuesFolder = playerService and playerService:FindFirstChild("Values")
-	local myValues = valuesFolder and valuesFolder:FindFirstChild(LocalPlayer.Name)
-
-	if myValues then
-		local staminaObj = myValues:FindFirstChild("Stamina")
-		if staminaObj and (staminaObj:IsA("NumberValue") or staminaObj:IsA("IntValue")) then
-			local maxVal = staminaObj:FindFirstChild("MaxValue")
-			local targetVal = (maxVal and maxVal.Value) or staminaObj:GetAttribute("MaxValue") or 657
+	local staminaObj = getPlayerStaminaObject()
+	if staminaObj then
+		local okMax, maxVal = pcall(function()
+			return staminaObj.MaxValue
+		end)
+		local targetVal = (okMax and type(maxVal) == "number" and maxVal > 0 and maxVal) or staminaObj.Value
+		if type(targetVal) == "number" and staminaObj.Value < targetVal then
 			pcall(function()
-				staminaObj.Value = math.max(staminaObj.Value, targetVal)
+				staminaObj.Value = targetVal
 			end)
 		end
 	end
+end
 
-	local char = LocalPlayer.Character
-	if char then
-		for _, desc in ipairs(char:GetDescendants()) do
-			if (desc:IsA("NumberValue") or desc:IsA("IntValue")) and string.lower(desc.Name) == "stamina" then
-				pcall(function()
-					desc.Value = 657
-				end)
+local function bindStaminaWatcher(enable)
+	if staminaConn then
+		staminaConn:Disconnect()
+		staminaConn = nil
+	end
+	if not enable then
+		return
+	end
+	local st = getPlayerStaminaObject()
+	if st then
+		staminaConn = st:GetPropertyChangedSignal("Value"):Connect(function()
+			if InfStaminaEnabled then
+				refillLocalStamina()
 			end
-		end
+		end)
 	end
 end
 
 local function applyInfStamina(enable)
 	InfStaminaEnabled = enable
 	setSkillStaminaCostsZero(enable)
+	bindStaminaWatcher(enable)
 	if enable then
 		refillLocalStamina()
 	end
@@ -473,13 +666,16 @@ local oldGui = parentContainer:FindFirstChild("MaestroDeElPensamiento_UI")
 if oldGui then
 	oldGui:Destroy()
 end
+local oldToggle = parentContainer:FindFirstChild("MaestroDeElPensamiento_ToggleUI")
+if oldToggle then
+	oldToggle:Destroy()
+end
 
 local screenGui = Instance.new("ScreenGui")
 screenGui.Name = "MaestroDeElPensamiento_UI"
 screenGui.ResetOnSpawn = false
 screenGui.Parent = parentContainer
 
--- UI independiente: solo un botón flotante para abrir/minimizar la ventana principal
 local toggleGui = Instance.new("ScreenGui")
 toggleGui.Name = "MaestroDeElPensamiento_ToggleUI"
 toggleGui.ResetOnSpawn = false
@@ -505,8 +701,8 @@ floatStroke.Thickness = 1.3
 
 local mainFrame = Instance.new("Frame")
 mainFrame.Name = "MainFrame"
-mainFrame.Size = UDim2.new(0, 380, 0, 412)
-mainFrame.Position = UDim2.new(0.5, -190, 0.3, -206)
+mainFrame.Size = UDim2.new(0, 380, 0, 512)
+mainFrame.Position = UDim2.new(0.5, -190, 0.22, -256)
 mainFrame.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
 mainFrame.BorderSizePixel = 0
 mainFrame.Active = true
@@ -523,7 +719,6 @@ local function syncMenuState(isOpen)
 	floatBtn.TextColor3 = isOpen and Color3.fromRGB(110, 140, 235) or Color3.fromRGB(220, 225, 240)
 end
 
--- Arrastrar botón flotante sin disparar el clic al moverlo
 local floatDragging, floatDragStart, floatStartPos, floatMoved
 floatBtn.InputBegan:Connect(function(input)
 	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
@@ -734,7 +929,7 @@ auraBox.MouseButton1Click:Connect(toggleAura)
 auraBtn.MouseButton1Click:Connect(toggleAura)
 
 -- Casilla 3: Inf Stamina
-local _, stamBox, stamBtn, setStamVisual = createCheckboxRow(112, "Inf Stamina (Costo 0 + Recarga)")
+local _, stamBox, stamBtn, setStamVisual = createCheckboxRow(112, "Inf Stamina (MaxValue + Costo 0)")
 local function toggleStam()
 	local nextState = not InfStaminaEnabled
 	setStamVisual(nextState)
@@ -761,6 +956,16 @@ local function toggleDay()
 end
 dayBox.MouseButton1Click:Connect(toggleDay)
 dayBtn.MouseButton1Click:Connect(toggleDay)
+
+-- Casilla 6: Velocidad Caballo al Montar
+local _, horseBox, horseBtn, setHorseVisual = createCheckboxRow(244, "Velocidad Caballo (RidingHorse)")
+local function toggleHorse()
+	local nextState = not HorseSpeedEnabled
+	setHorseVisual(nextState)
+	applyHorseSpeedToggle(nextState)
+end
+horseBox.MouseButton1Click:Connect(toggleHorse)
+horseBtn.MouseButton1Click:Connect(toggleHorse)
 
 -- Helper de Barra Deslizable (Slider)
 local function createSlider(yPos, labelPrefix, suffix, minVal, maxVal, initialVal, onChanged)
@@ -831,11 +1036,18 @@ local function createSlider(yPos, labelPrefix, suffix, minVal, maxVal, initialVa
 	end)
 end
 
-createSlider(244, "Radio de detección", " studs", 5, 100, AuraRadius, function(val)
+createSlider(288, "Multiplicador Caballo", "x", 1, 5, HorseSpeedMult, function(val)
+	HorseSpeedMult = val
+	if HorseSpeedEnabled then
+		syncHorseSpeedNow()
+	end
+end)
+
+createSlider(344, "Radio de detección", " studs", 5, 100, AuraRadius, function(val)
 	AuraRadius = val
 end)
 
-createSlider(300, "Umbral de vida (HP %)", "%", 1, 100, HpPercentThreshold, function(val)
+createSlider(400, "Umbral de vida (HP %)", "%", 1, 100, HpPercentThreshold, function(val)
 	HpPercentThreshold = val
 end)
 
