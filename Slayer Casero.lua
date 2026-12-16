@@ -1,5 +1,5 @@
 -- Nombre del script: Maestro de el Pensamiento
--- Categoría: Player (Solo CD Dash & Block + Siempre de Día sin Niebla/Fog + Kill Aura + Inf Stamina + Inf Jump + Velocidad Caballo + Botón Flotante)
+-- Categoría: Player (Solo CD Dash & Block + M1 Rápido en Presets + Kill Aura + Inf Stamina + Inf Jump + Siempre de Día + Botón Flotante MP)
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -35,12 +35,15 @@ local Skill_Info = safeRequire(
 		and globalFolder.PlayerProfile:FindFirstChild("Skill_Info")
 )
 local manage_cd = safeRequire(subsetsGameplay and subsetsGameplay:FindFirstChild("manage_cd"))
+local Skills_Module = safeRequire(globalFolder and globalFolder:FindFirstChild("Skills_Module"))
 local Utility = safeRequire(globalFolder and globalFolder:FindFirstChild("Utility"))
+local Combat_presets = safeRequire(globalFolder and globalFolder:FindFirstChild("Combat_presets"))
 
 -- ============================================================================
--- 2. LÓGICA DE COOLDOWN EN 0 (SOLO DASH Y BLOCKING)
+-- 2. LÓGICA DE COOLDOWN EN 0 (SOLO DASH Y BLOCKING + M1 EN COMBAT_PRESETS)
 -- ============================================================================
 local CdEnabled = false
+local FastM1Enabled = false
 local shcConnection = nil
 local TARGET_SKILLS = {
 	Dash = true,
@@ -162,6 +165,91 @@ local function zeroDashBlockShc(character)
 	end
 end
 
+-- Ajuste seguro en Combat_presets sin tocar shc.Value ni shc:GetAttribute("en")
+local savedPresetNumbers = {}
+local savedRootNumbers = {}
+local M1_TIME_KEYS = {
+	default = true,
+	default_before_hit = true,
+	default_before_swing = true,
+	run_swing_remove_on_first = true,
+}
+
+local function scalePresetTable(tbl, mult)
+	if type(tbl) ~= "table" then
+		return
+	end
+	for k, v in pairs(tbl) do
+		if type(v) == "number" and M1_TIME_KEYS[k] then
+			if savedPresetNumbers[v] == nil then
+				savedPresetNumbers[v] = { ref = tbl, key = k, orig = v }
+			end
+			pcall(function()
+				tbl[k] = v * mult
+			end)
+		elseif type(v) == "table" and (k == "delay_before_swing" or k == "delay_before_hit") then
+			for subK, subV in pairs(v) do
+				if type(subV) == "number" then
+					local token = tostring(v) .. ":" .. tostring(subK)
+					if savedPresetNumbers[token] == nil then
+						savedPresetNumbers[token] = { ref = v, key = subK, orig = subV }
+					end
+					pcall(function()
+						v[subK] = subV * mult
+					end)
+				end
+			end
+		end
+	end
+end
+
+local function applyFastM1Presets(enable)
+	FastM1Enabled = enable
+	if type(Combat_presets) ~= "table" then
+		return
+	end
+
+	if enable then
+		if savedRootNumbers.Default_Swing_Wait == nil and type(Combat_presets.Default_Swing_Wait) == "number" then
+			savedRootNumbers.Default_Swing_Wait = Combat_presets.Default_Swing_Wait
+		end
+		if savedRootNumbers.slow_walk_duration == nil and type(Combat_presets.slow_walk_duration) == "number" then
+			savedRootNumbers.slow_walk_duration = Combat_presets.slow_walk_duration
+		end
+		pcall(function()
+			if type(Combat_presets.Default_Swing_Wait) == "number" then
+				Combat_presets.Default_Swing_Wait = Combat_presets.Default_Swing_Wait * 0.25
+			end
+			if type(Combat_presets.slow_walk_duration) == "number" then
+				Combat_presets.slow_walk_duration = 0
+			end
+		end)
+
+		if type(Combat_presets.Presets) == "table" then
+			for _, preset in pairs(Combat_presets.Presets) do
+				scalePresetTable(preset, 0.25)
+			end
+		end
+	else
+		pcall(function()
+			if savedRootNumbers.Default_Swing_Wait ~= nil then
+				Combat_presets.Default_Swing_Wait = savedRootNumbers.Default_Swing_Wait
+			end
+			if savedRootNumbers.slow_walk_duration ~= nil then
+				Combat_presets.slow_walk_duration = savedRootNumbers.slow_walk_duration
+			end
+		end)
+		for _, entry in pairs(savedPresetNumbers) do
+			if type(entry.ref) == "table" then
+				pcall(function()
+					entry.ref[entry.key] = entry.orig
+				end)
+			end
+		end
+		table.clear(savedPresetNumbers)
+	end
+end
+
 local function applyNoDashBlockCooldown(enable)
 	CdEnabled = enable
 	captureAndSetCooldowns(enable)
@@ -277,17 +365,16 @@ local function runAuraPass()
 end
 
 -- ============================================================================
--- 4. LÓGICA DE INF STAMINA, INF JUMP, SIEMPRE DE DÍA Y VELOCIDAD CABALLO
+-- 4. LÓGICA DE INF STAMINA, INF JUMP Y SIEMPRE DE DÍA (SIN NIEBLA / FOG)
 -- ============================================================================
 local InfStaminaEnabled = false
 local InfJumpEnabled = false
 local AlwaysDayEnabled = false
-local HorseSpeedEnabled = false
-local HorseSpeedMult = 2 -- 1x a 5x
 local savedStaminaCosts = {}
+local origCanSkill = (type(Skills_Module) == "table" and type(Skills_Module.Can_Skill) == "function")
+	and Skills_Module.Can_Skill
+	or nil
 local staminaConn = nil
-local savedHorseWalkSpeeds = {} -- [Humanoid] = walkSpeedOriginal
-local horseSpeedConn = nil
 local savedLighting = {
 	ClockTime = Lighting.ClockTime,
 	Brightness = Lighting.Brightness,
@@ -311,162 +398,6 @@ local function getPlayerValuesFolder()
 	end
 	return valuesFolder
 end
-
-local function findActiveHorseModel()
-	local valuesFolder = getPlayerValuesFolder()
-	local ridingObj = valuesFolder and valuesFolder:FindFirstChild("RidingHorse")
-	if ridingObj and ridingObj:IsA("ObjectValue") and ridingObj.Value and ridingObj.Value:IsA("Instance") then
-		return ridingObj.Value
-	end
-
-	local char = LocalPlayer.Character
-	if char then
-		for _, child in ipairs(char:GetChildren()) do
-			if child:IsA("Model") and string.find(string.lower(child.Name), "horse", 1, true) then
-				return child
-			end
-		end
-	end
-	return nil
-end
-
-local function getHorseTargetHumanoid()
-	local horseModel = findActiveHorseModel()
-	if horseModel then
-		local hum = horseModel:FindFirstChildOfClass("Humanoid")
-		if hum then
-			return hum
-		end
-	end
-	local char = LocalPlayer.Character
-	return char and char:FindFirstChildOfClass("Humanoid") or nil
-end
-
-local function restoreHorseSpeeds()
-	if horseSpeedConn then
-		horseSpeedConn:Disconnect()
-		horseSpeedConn = nil
-	end
-	for hum, origSpeed in pairs(savedHorseWalkSpeeds) do
-		if hum and hum.Parent then
-			pcall(function()
-				hum.WalkSpeed = origSpeed
-			end)
-		end
-	end
-	table.clear(savedHorseWalkSpeeds)
-end
-
-local function syncHorseSpeedNow()
-	if not HorseSpeedEnabled then
-		return
-	end
-	local horseModel = findActiveHorseModel()
-	if not horseModel then
-		return
-	end
-	local targetHum = getHorseTargetHumanoid()
-	if not targetHum or targetHum.Health <= 0 then
-		return
-	end
-
-	if savedHorseWalkSpeeds[targetHum] == nil then
-		savedHorseWalkSpeeds[targetHum] = targetHum.WalkSpeed
-	end
-
-	local baseSpeed = savedHorseWalkSpeeds[targetHum]
-	if type(baseSpeed) == "number" and baseSpeed > 0 then
-		local desired = baseSpeed * HorseSpeedMult
-		if math.abs(targetHum.WalkSpeed - desired) > 0.05 then
-			pcall(function()
-				targetHum.WalkSpeed = desired
-			end)
-		end
-	end
-
-	if horseSpeedConn then
-		horseSpeedConn:Disconnect()
-		horseSpeedConn = nil
-	end
-	horseSpeedConn = targetHum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
-		if not HorseSpeedEnabled or not findActiveHorseModel() then
-			return
-		end
-		local base = savedHorseWalkSpeeds[targetHum]
-		if type(base) == "number" and base > 0 then
-			local want = base * HorseSpeedMult
-			if math.abs(targetHum.WalkSpeed - want) > 0.05 then
-				pcall(function()
-					targetHum.WalkSpeed = want
-				end)
-			end
-		end
-	end)
-end
-
-local function applyHorseSpeedToggle(enable)
-	HorseSpeedEnabled = enable
-	if enable then
-		syncHorseSpeedNow()
-	else
-		restoreHorseSpeeds()
-	end
-end
-
-local function hookHorseEvents()
-	local valuesFolder = getPlayerValuesFolder()
-	if valuesFolder then
-		valuesFolder.ChildAdded:Connect(function(child)
-			if child.Name == "RidingHorse" then
-				task.defer(syncHorseSpeedNow)
-				if child:IsA("ObjectValue") then
-					child.Changed:Connect(function()
-						task.defer(syncHorseSpeedNow)
-					end)
-				end
-			end
-		end)
-		valuesFolder.ChildRemoved:Connect(function(child)
-			if child.Name == "RidingHorse" then
-				restoreHorseSpeeds()
-			end
-		end)
-		local existingRiding = valuesFolder:FindFirstChild("RidingHorse")
-		if existingRiding and existingRiding:IsA("ObjectValue") then
-			existingRiding.Changed:Connect(function()
-				task.defer(syncHorseSpeedNow)
-			end)
-		end
-	end
-
-	local function bindCharHorse(char)
-		if not char then return end
-		char.ChildAdded:Connect(function(child)
-			if child:IsA("Model") and string.find(string.lower(child.Name), "horse", 1, true) then
-				task.defer(syncHorseSpeedNow)
-			end
-		end)
-		char.ChildRemoved:Connect(function(child)
-			if child:IsA("Model") and string.find(string.lower(child.Name), "horse", 1, true) then
-				task.defer(function()
-					if not findActiveHorseModel() then
-						restoreHorseSpeeds()
-					end
-				end)
-			end
-		end)
-	end
-
-	if LocalPlayer.Character then
-		bindCharHorse(LocalPlayer.Character)
-	end
-	LocalPlayer.CharacterAdded:Connect(function(char)
-		restoreHorseSpeeds()
-		bindCharHorse(char)
-	end)
-end
-
-hookHorseEvents()
 
 local function clearFogAndAtmosphere(enable)
 	if enable then
@@ -638,6 +569,40 @@ local function applyInfStamina(enable)
 	InfStaminaEnabled = enable
 	setSkillStaminaCostsZero(enable)
 	bindStaminaWatcher(enable)
+
+	if type(Skills_Module) == "table" and origCanSkill then
+		if enable then
+			Skills_Module.Can_Skill = function(player, skillName, ...)
+				if player == LocalPlayer then
+					refillLocalStamina()
+					local infoDict = (type(Skill_Info) == "table") and Skill_Info or nil
+					local profDict = (type(PlayerProfile) == "table" and type(PlayerProfile.skill_info) == "table") and PlayerProfile.skill_info or nil
+					local prevInfoStam = (infoDict and infoDict[skillName] and infoDict[skillName].Stamina)
+					local prevProfStam = (profDict and profDict[skillName] and profDict[skillName].Stamina)
+					if infoDict and type(infoDict[skillName]) == "table" and type(infoDict[skillName].Stamina) == "number" then
+						infoDict[skillName].Stamina = 0
+					end
+					if profDict and type(profDict[skillName]) == "table" and type(profDict[skillName].Stamina) == "number" then
+						profDict[skillName].Stamina = 0
+					end
+					local okRes = { pcall(origCanSkill, player, skillName, ...) }
+					if prevInfoStam ~= nil and infoDict and type(infoDict[skillName]) == "table" then
+						infoDict[skillName].Stamina = prevInfoStam
+					end
+					if prevProfStam ~= nil and profDict and type(profDict[skillName]) == "table" then
+						profDict[skillName].Stamina = prevProfStam
+					end
+					if okRes[1] then
+						return table.unpack(okRes, 2)
+					end
+				end
+				return origCanSkill(player, skillName, ...)
+			end
+		else
+			Skills_Module.Can_Skill = origCanSkill
+		end
+	end
+
 	if enable then
 		refillLocalStamina()
 	end
@@ -701,8 +666,8 @@ floatStroke.Thickness = 1.3
 
 local mainFrame = Instance.new("Frame")
 mainFrame.Name = "MainFrame"
-mainFrame.Size = UDim2.new(0, 380, 0, 512)
-mainFrame.Position = UDim2.new(0.5, -190, 0.22, -256)
+mainFrame.Size = UDim2.new(0, 380, 0, 456)
+mainFrame.Position = UDim2.new(0.5, -190, 0.28, -228)
 mainFrame.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
 mainFrame.BorderSizePixel = 0
 mainFrame.Active = true
@@ -919,8 +884,18 @@ end
 cdBox.MouseButton1Click:Connect(toggleCd)
 cdBtn.MouseButton1Click:Connect(toggleCd)
 
--- Casilla 2: Kill Aura
-local _, auraBox, auraBtn, setAuraVisual = createCheckboxRow(68, "Kill Aura (Radio + % Vida -> HP 0)")
+-- Casilla 2: M1 Rápido en Presets (Sin tocar SHC)
+local _, m1Box, m1Btn, setM1Visual = createCheckboxRow(68, "M1 Rápido (Presets)")
+local function toggleM1()
+	local nextState = not FastM1Enabled
+	setM1Visual(nextState)
+	applyFastM1Presets(nextState)
+end
+m1Box.MouseButton1Click:Connect(toggleM1)
+m1Btn.MouseButton1Click:Connect(toggleM1)
+
+-- Casilla 3: Kill Aura
+local _, auraBox, auraBtn, setAuraVisual = createCheckboxRow(112, "Kill Aura (Radio + % Vida -> HP 0)")
 local function toggleAura()
 	KillAuraEnabled = not KillAuraEnabled
 	setAuraVisual(KillAuraEnabled)
@@ -928,8 +903,8 @@ end
 auraBox.MouseButton1Click:Connect(toggleAura)
 auraBtn.MouseButton1Click:Connect(toggleAura)
 
--- Casilla 3: Inf Stamina
-local _, stamBox, stamBtn, setStamVisual = createCheckboxRow(112, "Inf Stamina (MaxValue + Costo 0)")
+-- Casilla 4: Inf Stamina
+local _, stamBox, stamBtn, setStamVisual = createCheckboxRow(156, "Inf Stamina (MaxValue + Costo 0)")
 local function toggleStam()
 	local nextState = not InfStaminaEnabled
 	setStamVisual(nextState)
@@ -938,8 +913,8 @@ end
 stamBox.MouseButton1Click:Connect(toggleStam)
 stamBtn.MouseButton1Click:Connect(toggleStam)
 
--- Casilla 4: Inf Jump
-local _, jumpBox, jumpBtn, setJumpVisual = createCheckboxRow(156, "Inf Jump")
+-- Casilla 5: Inf Jump
+local _, jumpBox, jumpBtn, setJumpVisual = createCheckboxRow(200, "Inf Jump")
 local function toggleJump()
 	InfJumpEnabled = not InfJumpEnabled
 	setJumpVisual(InfJumpEnabled)
@@ -947,8 +922,8 @@ end
 jumpBox.MouseButton1Click:Connect(toggleJump)
 jumpBtn.MouseButton1Click:Connect(toggleJump)
 
--- Casilla 5: Siempre de Día (Sin Niebla / Fog)
-local _, dayBox, dayBtn, setDayVisual = createCheckboxRow(200, "Siempre de Día (Sin Niebla / Fog)")
+-- Casilla 6: Siempre de Día (Sin Niebla / Fog)
+local _, dayBox, dayBtn, setDayVisual = createCheckboxRow(244, "Siempre de Día (Sin Niebla / Fog)")
 local function toggleDay()
 	local nextState = not AlwaysDayEnabled
 	setDayVisual(nextState)
@@ -956,16 +931,6 @@ local function toggleDay()
 end
 dayBox.MouseButton1Click:Connect(toggleDay)
 dayBtn.MouseButton1Click:Connect(toggleDay)
-
--- Casilla 6: Velocidad Caballo al Montar
-local _, horseBox, horseBtn, setHorseVisual = createCheckboxRow(244, "Velocidad Caballo (RidingHorse)")
-local function toggleHorse()
-	local nextState = not HorseSpeedEnabled
-	setHorseVisual(nextState)
-	applyHorseSpeedToggle(nextState)
-end
-horseBox.MouseButton1Click:Connect(toggleHorse)
-horseBtn.MouseButton1Click:Connect(toggleHorse)
 
 -- Helper de Barra Deslizable (Slider)
 local function createSlider(yPos, labelPrefix, suffix, minVal, maxVal, initialVal, onChanged)
@@ -1036,18 +1001,11 @@ local function createSlider(yPos, labelPrefix, suffix, minVal, maxVal, initialVa
 	end)
 end
 
-createSlider(288, "Multiplicador Caballo", "x", 1, 5, HorseSpeedMult, function(val)
-	HorseSpeedMult = val
-	if HorseSpeedEnabled then
-		syncHorseSpeedNow()
-	end
-end)
-
-createSlider(344, "Radio de detección", " studs", 5, 100, AuraRadius, function(val)
+createSlider(288, "Radio de detección", " studs", 5, 100, AuraRadius, function(val)
 	AuraRadius = val
 end)
 
-createSlider(400, "Umbral de vida (HP %)", "%", 1, 100, HpPercentThreshold, function(val)
+createSlider(344, "Umbral de vida (HP %)", "%", 1, 100, HpPercentThreshold, function(val)
 	HpPercentThreshold = val
 end)
 
