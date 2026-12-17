@@ -370,11 +370,11 @@ end
 -- ============================================================================
 -- 4. LÓGICA DE HITBOX NPC + ACERCAMIENTO M1 & SKILLS + AUTO-TARGET (SOLO VIVOS)
 -- ============================================================================
-local HitboxEnabled = false
-local CombatSnapEnabled = false
+local HitboxEnabled = true
+local CombatSnapEnabled = true
 local AutoTargetOnCombat = true
-local HitboxSizeValue = 16
-local CombatSnapDistance = 5
+local HitboxSizeValue = 4
+local CombatSnapDistance = 1
 local lockedNpcModel = nil
 local aliveNpcList = {}
 local originalHitboxParts = {}
@@ -664,9 +664,9 @@ end)
 -- ============================================================================
 -- 5. LÓGICA DE INF STAMINA, INF JUMP Y SIEMPRE DE DÍA (SIN NIEBLA / FOG)
 -- ============================================================================
-local InfStaminaEnabled = false
-local InfJumpEnabled = false
-local AlwaysDayEnabled = false
+local InfStaminaEnabled = true
+local InfJumpEnabled = true
+local AlwaysDayEnabled = true
 local savedStaminaCosts = {}
 local staminaConn = nil
 local savedLighting = {
@@ -1362,7 +1362,7 @@ createSlider(376, "Tamaño Hitbox NPC", " studs", 4, 80, HitboxSizeValue, functi
 	end
 end)
 
-createSlider(430, "Distancia acercar M1/Skill", " studs", 2, 20, CombatSnapDistance, function(val)
+createSlider(430, "Distancia acercar M1/Skill", " studs", 1, 20, CombatSnapDistance, function(val)
 	CombatSnapDistance = val
 end)
 
@@ -1373,6 +1373,23 @@ end)
 createSlider(538, "Umbral de vida (HP %)", "%", 1, 100, HpPercentThreshold, function(val)
 	HpPercentThreshold = val
 end)
+
+-- Aplicar estado inicial por defecto al abrir el script
+setCdVisual(true)
+applyNoDashBlockCooldown(true)
+
+setM1Visual(true)
+applyFastM1Presets(true)
+
+setSnapVisual(CombatSnapEnabled)
+setHitboxVisual(HitboxEnabled)
+setAuraVisual(KillAuraEnabled)
+setStamVisual(InfStaminaEnabled)
+setJumpVisual(InfJumpEnabled)
+setDayVisual(AlwaysDayEnabled)
+
+applyInfStamina(InfStaminaEnabled)
+applyAlwaysDay(AlwaysDayEnabled)
 
 RunService.Heartbeat:Connect(function()
 	if AlwaysDayEnabled then
@@ -1407,3 +1424,6 @@ end)
 
 collectAliveNpcs()
 syncTargetSummary()
+if HitboxEnabled then
+	updateNpcHitboxes()
+end
