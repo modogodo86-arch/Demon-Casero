@@ -1,5 +1,5 @@
 -- Nombre del script: Maestro de el Pensamiento
--- Categoría: Player (Solo CD Dash & Block + M1 Rápido en Presets + Kill Aura + Inf Stamina + Inf Jump + Siempre de Día + Botón Flotante MP)
+-- Categoría: Player (Solo CD Dash & Block + M1 Rápido en Presets + Kill Aura + Inf Stamina + Inf Jump + Siempre de Día + Hitbox NPC + M1 & Skills Auto-Target + M1 Sostenido Continuo + Botón Flotante MP)
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -10,6 +10,7 @@ local Lighting = game:GetService("Lighting")
 local CoreGui = game:GetService("CoreGui")
 
 local LocalPlayer = Players.LocalPlayer
+local Mouse = LocalPlayer:GetMouse()
 
 -- ============================================================================
 -- 1. UTILIDADES Y REFERENCIAS DE MÓDULOS
@@ -165,7 +166,6 @@ local function zeroDashBlockShc(character)
 	end
 end
 
--- Ajuste seguro en Combat_presets sin tocar shc.Value ni shc:GetAttribute("en")
 local savedPresetNumbers = {}
 local savedRootNumbers = {}
 local M1_TIME_KEYS = {
@@ -304,11 +304,14 @@ local function getNpcPosition(model)
 	return root and root.Position or nil
 end
 
-local function isValidNpc(model, hum)
-	if not model or not hum or hum.MaxHealth <= 0 then
+local function isAliveValidNpc(model, hum)
+	if not model or not model.Parent or not model:IsA("Model") then
 		return false
 	end
-	if Players:GetPlayerFromCharacter(model) ~= nil then
+	if not hum or hum.MaxHealth <= 0 or hum.Health <= 0 then
+		return false
+	end
+	if Players:GetPlayerFromCharacter(model) ~= nil or model == LocalPlayer.Character then
 		return false
 	end
 	local lowName = string.lower(model.Name)
@@ -350,7 +353,7 @@ local function runAuraPass()
 	for _, desc in ipairs(pool) do
 		if desc:IsA("Humanoid") then
 			local model = desc.Parent
-			if isValidNpc(model, desc) and desc.Health > 0 then
+			if isAliveValidNpc(model, desc) then
 				local pos = getNpcPosition(model)
 				if pos then
 					local dist = (pos - origin).Magnitude
@@ -365,15 +368,306 @@ local function runAuraPass()
 end
 
 -- ============================================================================
--- 4. LÓGICA DE INF STAMINA, INF JUMP Y SIEMPRE DE DÍA (SIN NIEBLA / FOG)
+-- 4. LÓGICA DE HITBOX NPC + ACERCAMIENTO M1 & SKILLS + AUTO-TARGET (SOLO VIVOS)
+-- ============================================================================
+local HitboxEnabled = false
+local CombatSnapEnabled = false
+local AutoTargetOnCombat = true
+local HitboxSizeValue = 16
+local CombatSnapDistance = 5
+local lockedNpcModel = nil
+local aliveNpcList = {}
+local originalHitboxParts = {}
+local targetLabelRef = nil
+local isHoldingM1 = false
+
+local SKILL_KEY_CODES = {
+	[Enum.KeyCode.X] = true,
+	[Enum.KeyCode.V] = true,
+	[Enum.KeyCode.E] = true,
+	[Enum.KeyCode.L] = true,
+	[Enum.KeyCode.Z] = true,
+	[Enum.KeyCode.C] = true,
+	[Enum.KeyCode.B] = true,
+	[Enum.KeyCode.K] = true,
+	[Enum.KeyCode.J] = true,
+}
+
+local function getNpcsScanRoot()
+	local humanoids = Workspace:FindFirstChild("Humanoids")
+	local regions = humanoids and humanoids:FindFirstChild("Regions")
+	local misc = regions and regions:FindFirstChild("Misc")
+	local activeNpcs = misc and misc:FindFirstChild("ActiveNpcs")
+	return activeNpcs or humanoids or Workspace
+end
+
+local function findNpcAncestorModel(inst)
+	local cur = inst
+	while cur and cur ~= Workspace do
+		if cur:IsA("Model") and cur ~= LocalPlayer.Character and Players:GetPlayerFromCharacter(cur) == nil then
+			local hum = cur:FindFirstChildOfClass("Humanoid")
+			if hum and isAliveValidNpc(cur, hum) then
+				return cur, hum
+			end
+		end
+		cur = cur.Parent
+	end
+	return nil, nil
+end
+
+local function collectAliveNpcs()
+	local rootFolder = getNpcsScanRoot()
+	local list = {}
+	for _, desc in ipairs(rootFolder:GetDescendants()) do
+		if desc:IsA("Humanoid") then
+			local model = desc.Parent
+			if isAliveValidNpc(model, desc) then
+				table.insert(list, { model = model, hum = desc })
+			end
+		end
+	end
+	aliveNpcList = list
+
+	if lockedNpcModel then
+		local lHum = lockedNpcModel.Parent and lockedNpcModel:FindFirstChildOfClass("Humanoid")
+		if not lHum or not isAliveValidNpc(lockedNpcModel, lHum) then
+			lockedNpcModel = nil
+		end
+	end
+end
+
+local function getBestHitboxPart(npcModel)
+	if not npcModel then
+		return nil
+	end
+	return npcModel:FindFirstChild("HumanoidRootPart")
+		or npcModel:FindFirstChild("UpperTorso")
+		or npcModel:FindFirstChild("Torso")
+		or npcModel:FindFirstChild("Head")
+		or npcModel.PrimaryPart
+end
+
+local function restoreSingleHitboxPart(part)
+	local saved = originalHitboxParts[part]
+	if saved then
+		if part and part.Parent then
+			pcall(function()
+				part.Size = saved.Size
+				part.Transparency = saved.Transparency
+				part.CanCollide = saved.CanCollide
+				part.Massless = saved.Massless
+			end)
+		end
+		originalHitboxParts[part] = nil
+	end
+end
+
+local function restoreAllHitboxes()
+	for part in pairs(originalHitboxParts) do
+		restoreSingleHitboxPart(part)
+	end
+end
+
+local function applyHitboxToPart(part)
+	if not part or not part:IsA("BasePart") or not part.Parent then
+		return
+	end
+	if not originalHitboxParts[part] then
+		originalHitboxParts[part] = {
+			Size = part.Size,
+			Transparency = part.Transparency,
+			CanCollide = part.CanCollide,
+			Massless = part.Massless,
+		}
+	end
+	pcall(function()
+		part.Size = Vector3.new(HitboxSizeValue, HitboxSizeValue, HitboxSizeValue)
+		part.Transparency = 0.7
+		part.CanCollide = false
+		part.Massless = true
+	end)
+end
+
+local function syncTargetSummary()
+	if not targetLabelRef then
+		return
+	end
+	if lockedNpcModel and lockedNpcModel.Parent then
+		local lHum = lockedNpcModel:FindFirstChildOfClass("Humanoid")
+		if lHum and isAliveValidNpc(lockedNpcModel, lHum) then
+			targetLabelRef.Text = "Objetivo: " .. lockedNpcModel.Name .. " (HP " .. tostring(math.floor(lHum.Health)) .. ") | Vivos: " .. tostring(#aliveNpcList)
+			return
+		end
+	end
+	targetLabelRef.Text = "Objetivo: Auto al 1er M1/Skill | Vivos: " .. tostring(#aliveNpcList)
+end
+
+local function updateNpcHitboxes()
+	if not HitboxEnabled then
+		if next(originalHitboxParts) ~= nil then
+			restoreAllHitboxes()
+		end
+		return
+	end
+
+	local activeParts = {}
+	local targetFilterActive = (lockedNpcModel ~= nil)
+
+	for _, entry in ipairs(aliveNpcList) do
+		local model = entry.model
+		if not targetFilterActive or model == lockedNpcModel then
+			local part = getBestHitboxPart(model)
+			if part and part:IsA("BasePart") then
+				activeParts[part] = true
+				applyHitboxToPart(part)
+			end
+		end
+	end
+
+	for part in pairs(originalHitboxParts) do
+		if not activeParts[part] then
+			restoreSingleHitboxPart(part)
+		end
+	end
+end
+
+local function findNearestAliveNpc(maxDist)
+	local origin = getPlayerOrigin()
+	if not origin then
+		return nil
+	end
+	local bestModel, bestDist = nil, maxDist or math.huge
+	for _, entry in ipairs(aliveNpcList) do
+		local pos = getNpcPosition(entry.model)
+		if pos then
+			local d = (pos - origin).Magnitude
+			if d < bestDist then
+				bestDist = d
+				bestModel = entry.model
+			end
+		end
+	end
+	return bestModel
+end
+
+local function detectTargetFromCombatAction()
+	if not AutoTargetOnCombat then
+		return
+	end
+	collectAliveNpcs()
+
+	if lockedNpcModel then
+		local lHum = lockedNpcModel.Parent and lockedNpcModel:FindFirstChildOfClass("Humanoid")
+		if lHum and isAliveValidNpc(lockedNpcModel, lHum) then
+			return
+		end
+		lockedNpcModel = nil
+	end
+
+	local hoveredModel = nil
+	pcall(function()
+		if Mouse and Mouse.Target then
+			hoveredModel = findNpcAncestorModel(Mouse.Target)
+		end
+	end)
+
+	if hoveredModel then
+		lockedNpcModel = hoveredModel
+		syncTargetSummary()
+		return
+	end
+
+	local nearest = findNearestAliveNpc(85)
+	if nearest then
+		lockedNpcModel = nearest
+		syncTargetSummary()
+	end
+end
+
+local function performCombatSnapToTarget()
+	if not CombatSnapEnabled then
+		return
+	end
+	local char = LocalPlayer.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not root then
+		return
+	end
+
+	local target = lockedNpcModel
+	if target then
+		local tHum = target.Parent and target:FindFirstChildOfClass("Humanoid")
+		if not tHum or not isAliveValidNpc(target, tHum) then
+			target = nil
+			lockedNpcModel = nil
+		end
+	end
+
+	if not target then
+		target = findNearestAliveNpc(85)
+		if target and AutoTargetOnCombat then
+			lockedNpcModel = target
+		end
+	end
+
+	local tRoot = target and (target:FindFirstChild("HumanoidRootPart") or target.PrimaryPart)
+	if tRoot and tRoot:IsA("BasePart") then
+		local backVec = -tRoot.CFrame.LookVector
+		local flatBack = Vector3.new(backVec.X, 0, backVec.Z)
+		if flatBack.Magnitude < 0.01 then
+			flatBack = Vector3.new(0, 0, -1)
+		end
+		local desiredPos = tRoot.Position + (flatBack.Unit * CombatSnapDistance)
+		pcall(function()
+			root.CFrame = CFrame.lookAt(desiredPos, tRoot.Position)
+		end)
+	end
+	syncTargetSummary()
+end
+
+local function handleCombatTrigger()
+	detectTargetFromCombatAction()
+	if CombatSnapEnabled then
+		performCombatSnapToTarget()
+	end
+	if HitboxEnabled then
+		updateNpcHitboxes()
+	end
+end
+
+local origCanSkill = (type(Skills_Module) == "table" and type(Skills_Module.Can_Skill) == "function")
+	and Skills_Module.Can_Skill
+	or nil
+
+UserInputService.InputBegan:Connect(function(input, processed)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		if not processed then
+			isHoldingM1 = true
+			handleCombatTrigger()
+		end
+		return
+	end
+	if processed then
+		return
+	end
+	if input.UserInputType == Enum.UserInputType.Keyboard and SKILL_KEY_CODES[input.KeyCode] then
+		handleCombatTrigger()
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		isHoldingM1 = false
+	end
+end)
+
+-- ============================================================================
+-- 5. LÓGICA DE INF STAMINA, INF JUMP Y SIEMPRE DE DÍA (SIN NIEBLA / FOG)
 -- ============================================================================
 local InfStaminaEnabled = false
 local InfJumpEnabled = false
 local AlwaysDayEnabled = false
 local savedStaminaCosts = {}
-local origCanSkill = (type(Skills_Module) == "table" and type(Skills_Module.Can_Skill) == "function")
-	and Skills_Module.Can_Skill
-	or nil
 local staminaConn = nil
 local savedLighting = {
 	ClockTime = Lighting.ClockTime,
@@ -565,43 +859,50 @@ local function bindStaminaWatcher(enable)
 	end
 end
 
+local function refreshSkillsModuleHook()
+	if type(Skills_Module) ~= "table" or not origCanSkill then
+		return
+	end
+
+	Skills_Module.Can_Skill = function(player, skillName, ...)
+		if player == LocalPlayer then
+			handleCombatTrigger()
+
+			if InfStaminaEnabled then
+				refillLocalStamina()
+				local infoDict = (type(Skill_Info) == "table") and Skill_Info or nil
+				local profDict = (type(PlayerProfile) == "table" and type(PlayerProfile.skill_info) == "table") and PlayerProfile.skill_info or nil
+				local prevInfoStam = (infoDict and infoDict[skillName] and infoDict[skillName].Stamina)
+				local prevProfStam = (profDict and profDict[skillName] and profDict[skillName].Stamina)
+				if infoDict and type(infoDict[skillName]) == "table" and type(infoDict[skillName].Stamina) == "number" then
+					infoDict[skillName].Stamina = 0
+				end
+				if profDict and type(profDict[skillName]) == "table" and type(profDict[skillName].Stamina) == "number" then
+					profDict[skillName].Stamina = 0
+				end
+				local okRes = { pcall(origCanSkill, player, skillName, ...) }
+				if prevInfoStam ~= nil and infoDict and type(infoDict[skillName]) == "table" then
+					infoDict[skillName].Stamina = prevInfoStam
+				end
+				if prevProfStam ~= nil and profDict and type(profDict[skillName]) == "table" then
+					profDict[skillName].Stamina = prevProfStam
+				end
+				if okRes[1] then
+					return table.unpack(okRes, 2)
+				end
+			end
+		end
+		return origCanSkill(player, skillName, ...)
+	end
+end
+
+refreshSkillsModuleHook()
+
 local function applyInfStamina(enable)
 	InfStaminaEnabled = enable
 	setSkillStaminaCostsZero(enable)
 	bindStaminaWatcher(enable)
-
-	if type(Skills_Module) == "table" and origCanSkill then
-		if enable then
-			Skills_Module.Can_Skill = function(player, skillName, ...)
-				if player == LocalPlayer then
-					refillLocalStamina()
-					local infoDict = (type(Skill_Info) == "table") and Skill_Info or nil
-					local profDict = (type(PlayerProfile) == "table" and type(PlayerProfile.skill_info) == "table") and PlayerProfile.skill_info or nil
-					local prevInfoStam = (infoDict and infoDict[skillName] and infoDict[skillName].Stamina)
-					local prevProfStam = (profDict and profDict[skillName] and profDict[skillName].Stamina)
-					if infoDict and type(infoDict[skillName]) == "table" and type(infoDict[skillName].Stamina) == "number" then
-						infoDict[skillName].Stamina = 0
-					end
-					if profDict and type(profDict[skillName]) == "table" and type(profDict[skillName].Stamina) == "number" then
-						profDict[skillName].Stamina = 0
-					end
-					local okRes = { pcall(origCanSkill, player, skillName, ...) }
-					if prevInfoStam ~= nil and infoDict and type(infoDict[skillName]) == "table" then
-						infoDict[skillName].Stamina = prevInfoStam
-					end
-					if prevProfStam ~= nil and profDict and type(profDict[skillName]) == "table" then
-						profDict[skillName].Stamina = prevProfStam
-					end
-					if okRes[1] then
-						return table.unpack(okRes, 2)
-					end
-				end
-				return origCanSkill(player, skillName, ...)
-			end
-		else
-			Skills_Module.Can_Skill = origCanSkill
-		end
-	end
+	refreshSkillsModuleHook()
 
 	if enable then
 		refillLocalStamina()
@@ -622,7 +923,7 @@ UserInputService.JumpRequest:Connect(function()
 end)
 
 -- ============================================================================
--- 5. INTERFAZ OSCURA "MAESTRO DE EL PENSAMIENTO" + BOTÓN FLOTANTE INDEPENDIENTE
+-- 6. INTERFAZ OSCURA "MAESTRO DE EL PENSAMIENTO" + BOTÓN FLOTANTE INDEPENDIENTE
 -- ============================================================================
 local parentContainer = (pcall(function()
 	return CoreGui
@@ -666,8 +967,8 @@ floatStroke.Thickness = 1.3
 
 local mainFrame = Instance.new("Frame")
 mainFrame.Name = "MainFrame"
-mainFrame.Size = UDim2.new(0, 380, 0, 456)
-mainFrame.Position = UDim2.new(0.5, -190, 0.28, -228)
+mainFrame.Size = UDim2.new(0, 384, 0, 520)
+mainFrame.Position = UDim2.new(0.5, -192, 0.5, -260)
 mainFrame.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
 mainFrame.BorderSizePixel = 0
 mainFrame.Active = true
@@ -795,11 +1096,14 @@ UserInputService.InputEnded:Connect(function(input)
 	end
 end)
 
-local content = Instance.new("Frame")
+local content = Instance.new("ScrollingFrame")
 content.Name = "Content"
-content.Size = UDim2.new(1, -20, 1, -46)
-content.Position = UDim2.new(0, 10, 0, 42)
+content.Size = UDim2.new(1, -16, 1, -44)
+content.Position = UDim2.new(0, 8, 0, 40)
 content.BackgroundTransparency = 1
+content.BorderSizePixel = 0
+content.ScrollBarThickness = 4
+content.CanvasSize = UDim2.new(0, 0, 0, 680)
 content.Parent = mainFrame
 
 local categoryLabel = Instance.new("TextLabel")
@@ -807,7 +1111,7 @@ categoryLabel.Name = "Category_Player"
 categoryLabel.Size = UDim2.new(1, 0, 0, 20)
 categoryLabel.BackgroundTransparency = 1
 categoryLabel.Font = Enum.Font.GothamBold
-categoryLabel.Text = "• PLAYER"
+categoryLabel.Text = "• PLAYER & COMBATE"
 categoryLabel.TextColor3 = Color3.fromRGB(110, 140, 235)
 categoryLabel.TextSize = 11
 categoryLabel.TextXAlignment = Enum.TextXAlignment.Left
@@ -815,7 +1119,7 @@ categoryLabel.Parent = content
 
 local function createCheckboxRow(yPos, text)
 	local row = Instance.new("Frame")
-	row.Size = UDim2.new(1, 0, 0, 38)
+	row.Size = UDim2.new(1, -6, 0, 36)
 	row.Position = UDim2.new(0, 0, 0, yPos)
 	row.BackgroundColor3 = Color3.fromRGB(24, 24, 30)
 	row.BorderSizePixel = 0
@@ -874,8 +1178,7 @@ local function createCheckboxRow(yPos, text)
 	return row, box, btn, setVisual
 end
 
--- Casilla 1: Solo CD de Dash y Block en 0
-local _, cdBox, cdBtn, setCdVisual = createCheckboxRow(24, "Cooldown en 0 (Solo Dash & Block)")
+local _, cdBox, cdBtn, setCdVisual = createCheckboxRow(22, "Cooldown en 0 (Solo Dash & Block)")
 local function toggleCd()
 	local nextState = not CdEnabled
 	setCdVisual(nextState)
@@ -884,8 +1187,7 @@ end
 cdBox.MouseButton1Click:Connect(toggleCd)
 cdBtn.MouseButton1Click:Connect(toggleCd)
 
--- Casilla 2: M1 Rápido en Presets (Sin tocar SHC)
-local _, m1Box, m1Btn, setM1Visual = createCheckboxRow(68, "M1 Rápido (Presets)")
+local _, m1Box, m1Btn, setM1Visual = createCheckboxRow(62, "M1 Rápido (Presets)")
 local function toggleM1()
 	local nextState = not FastM1Enabled
 	setM1Visual(nextState)
@@ -894,8 +1196,32 @@ end
 m1Box.MouseButton1Click:Connect(toggleM1)
 m1Btn.MouseButton1Click:Connect(toggleM1)
 
--- Casilla 3: Kill Aura
-local _, auraBox, auraBtn, setAuraVisual = createCheckboxRow(112, "Kill Aura (Radio + % Vida -> HP 0)")
+local _, snapBox, snapBtn, setSnapVisual = createCheckboxRow(102, "M1/Skills Acercar + Fijar 1er Uso (Vivos)")
+local function toggleSnap()
+	CombatSnapEnabled = not CombatSnapEnabled
+	setSnapVisual(CombatSnapEnabled)
+	if CombatSnapEnabled then
+		detectTargetFromCombatAction()
+	end
+end
+snapBox.MouseButton1Click:Connect(toggleSnap)
+snapBtn.MouseButton1Click:Connect(toggleSnap)
+
+local _, hitboxBox, hitboxBtn, setHitboxVisual = createCheckboxRow(142, "Hitbox NPC (Solo Vivos)")
+local function toggleHitbox()
+	HitboxEnabled = not HitboxEnabled
+	setHitboxVisual(HitboxEnabled)
+	if not HitboxEnabled then
+		restoreAllHitboxes()
+	else
+		collectAliveNpcs()
+		updateNpcHitboxes()
+	end
+end
+hitboxBox.MouseButton1Click:Connect(toggleHitbox)
+hitboxBtn.MouseButton1Click:Connect(toggleHitbox)
+
+local _, auraBox, auraBtn, setAuraVisual = createCheckboxRow(182, "Kill Aura (Radio + % Vida -> HP 0)")
 local function toggleAura()
 	KillAuraEnabled = not KillAuraEnabled
 	setAuraVisual(KillAuraEnabled)
@@ -903,8 +1229,7 @@ end
 auraBox.MouseButton1Click:Connect(toggleAura)
 auraBtn.MouseButton1Click:Connect(toggleAura)
 
--- Casilla 4: Inf Stamina
-local _, stamBox, stamBtn, setStamVisual = createCheckboxRow(156, "Inf Stamina (MaxValue + Costo 0)")
+local _, stamBox, stamBtn, setStamVisual = createCheckboxRow(222, "Inf Stamina (MaxValue + Costo 0)")
 local function toggleStam()
 	local nextState = not InfStaminaEnabled
 	setStamVisual(nextState)
@@ -913,8 +1238,7 @@ end
 stamBox.MouseButton1Click:Connect(toggleStam)
 stamBtn.MouseButton1Click:Connect(toggleStam)
 
--- Casilla 5: Inf Jump
-local _, jumpBox, jumpBtn, setJumpVisual = createCheckboxRow(200, "Inf Jump")
+local _, jumpBox, jumpBtn, setJumpVisual = createCheckboxRow(262, "Inf Jump")
 local function toggleJump()
 	InfJumpEnabled = not InfJumpEnabled
 	setJumpVisual(InfJumpEnabled)
@@ -922,8 +1246,7 @@ end
 jumpBox.MouseButton1Click:Connect(toggleJump)
 jumpBtn.MouseButton1Click:Connect(toggleJump)
 
--- Casilla 6: Siempre de Día (Sin Niebla / Fog)
-local _, dayBox, dayBtn, setDayVisual = createCheckboxRow(244, "Siempre de Día (Sin Niebla / Fog)")
+local _, dayBox, dayBtn, setDayVisual = createCheckboxRow(302, "Siempre de Día (Sin Niebla / Fog)")
 local function toggleDay()
 	local nextState = not AlwaysDayEnabled
 	setDayVisual(nextState)
@@ -932,10 +1255,41 @@ end
 dayBox.MouseButton1Click:Connect(toggleDay)
 dayBtn.MouseButton1Click:Connect(toggleDay)
 
--- Helper de Barra Deslizable (Slider)
+targetLabelRef = Instance.new("TextLabel")
+targetLabelRef.Size = UDim2.new(1, -110, 0, 26)
+targetLabelRef.Position = UDim2.new(0, 2, 0, 344)
+targetLabelRef.BackgroundTransparency = 1
+targetLabelRef.Font = Enum.Font.GothamMedium
+targetLabelRef.Text = "Objetivo: Auto al 1er M1/Skill | Vivos: 0"
+targetLabelRef.TextColor3 = Color3.fromRGB(145, 215, 255)
+targetLabelRef.TextSize = 11
+targetLabelRef.TextXAlignment = Enum.TextXAlignment.Left
+targetLabelRef.TextTruncate = Enum.TextTruncate.AtEnd
+targetLabelRef.Parent = content
+
+local releaseTargetBtn = Instance.new("TextButton")
+releaseTargetBtn.Size = UDim2.new(0, 98, 0, 24)
+releaseTargetBtn.Position = UDim2.new(1, -104, 0, 345)
+releaseTargetBtn.BackgroundColor3 = Color3.fromRGB(32, 32, 40)
+releaseTargetBtn.Text = "Liberar Obj."
+releaseTargetBtn.TextColor3 = Color3.fromRGB(220, 220, 230)
+releaseTargetBtn.Font = Enum.Font.GothamBold
+releaseTargetBtn.TextSize = 10
+releaseTargetBtn.BorderSizePixel = 0
+releaseTargetBtn.Parent = content
+Instance.new("UICorner", releaseTargetBtn).CornerRadius = UDim.new(0, 5)
+releaseTargetBtn.MouseButton1Click:Connect(function()
+	lockedNpcModel = nil
+	restoreAllHitboxes()
+	syncTargetSummary()
+	if HitboxEnabled then
+		updateNpcHitboxes()
+	end
+end)
+
 local function createSlider(yPos, labelPrefix, suffix, minVal, maxVal, initialVal, onChanged)
 	local frame = Instance.new("Frame")
-	frame.Size = UDim2.new(1, 0, 0, 50)
+	frame.Size = UDim2.new(1, -6, 0, 48)
 	frame.Position = UDim2.new(0, 0, 0, yPos)
 	frame.BackgroundColor3 = Color3.fromRGB(24, 24, 30)
 	frame.BorderSizePixel = 0
@@ -947,7 +1301,7 @@ local function createSlider(yPos, labelPrefix, suffix, minVal, maxVal, initialVa
 	fStroke.Thickness = 1
 
 	local header = Instance.new("TextLabel")
-	header.Size = UDim2.new(1, -20, 0, 20)
+	header.Size = UDim2.new(1, -20, 0, 18)
 	header.Position = UDim2.new(0, 10, 0, 4)
 	header.BackgroundTransparency = 1
 	header.Font = Enum.Font.GothamMedium
@@ -959,7 +1313,7 @@ local function createSlider(yPos, labelPrefix, suffix, minVal, maxVal, initialVa
 
 	local track = Instance.new("Frame")
 	track.Size = UDim2.new(1, -20, 0, 8)
-	track.Position = UDim2.new(0, 10, 0, 31)
+	track.Position = UDim2.new(0, 10, 0, 30)
 	track.BackgroundColor3 = Color3.fromRGB(14, 14, 18)
 	track.BorderSizePixel = 0
 	track.Parent = frame
@@ -1001,11 +1355,22 @@ local function createSlider(yPos, labelPrefix, suffix, minVal, maxVal, initialVa
 	end)
 end
 
-createSlider(288, "Radio de detección", " studs", 5, 100, AuraRadius, function(val)
+createSlider(376, "Tamaño Hitbox NPC", " studs", 4, 80, HitboxSizeValue, function(val)
+	HitboxSizeValue = val
+	if HitboxEnabled then
+		updateNpcHitboxes()
+	end
+end)
+
+createSlider(430, "Distancia acercar M1/Skill", " studs", 2, 20, CombatSnapDistance, function(val)
+	CombatSnapDistance = val
+end)
+
+createSlider(484, "Radio de detección", " studs", 5, 100, AuraRadius, function(val)
 	AuraRadius = val
 end)
 
-createSlider(344, "Umbral de vida (HP %)", "%", 1, 100, HpPercentThreshold, function(val)
+createSlider(538, "Umbral de vida (HP %)", "%", 1, 100, HpPercentThreshold, function(val)
 	HpPercentThreshold = val
 end)
 
@@ -1018,13 +1383,27 @@ RunService.Heartbeat:Connect(function()
 		refillLocalStamina()
 	end
 
-	if not KillAuraEnabled then
-		return
+	if isHoldingM1 and CombatSnapEnabled then
+		performCombatSnapToTarget()
 	end
+
 	local now = os.clock()
-	if now - lastScanTick < scanInterval then
-		return
+	if now - lastScanTick >= scanInterval then
+		lastScanTick = now
+		collectAliveNpcs()
+		syncTargetSummary()
+		if HitboxEnabled then
+			updateNpcHitboxes()
+		end
+		if KillAuraEnabled then
+			runAuraPass()
+		end
 	end
-	lastScanTick = now
-	runAuraPass()
 end)
+
+screenGui.Destroying:Connect(function()
+	restoreAllHitboxes()
+end)
+
+collectAliveNpcs()
+syncTargetSummary()
